@@ -115,7 +115,6 @@ pub mod raindrops_matches {
 
         Ok(())
     }
-
     pub fn resize_oracle<'a, 'b, 'c, 'info>(
         ctx: Context<'a, 'b, 'c, 'info, ResizeOracle<'info>>,
         args: ResizeOracleArgs,
