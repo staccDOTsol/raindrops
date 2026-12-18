@@ -4,11 +4,8 @@ use crate::utils::{
     assert_is_ata, close_token_account, is_namespace_program_caller, is_valid_validation,
     spl_token_burn, spl_token_transfer, verify, TokenBurnParams, TokenTransferParams,
 };
-use anchor_lang::{
-    prelude::*,
-    solana_program::{program::invoke, system_instruction},
-    AnchorDeserialize, AnchorSerialize, Discriminator,
-};
+use anchor_lang::solana_program::{program::invoke, system_instruction};
+use anchor_lang::{prelude::*, AnchorDeserialize, AnchorSerialize, Discriminator};
 use anchor_spl::token::{Mint, TokenAccount};
 use arrayref::array_ref;
 anchor_lang::declare_id!("mtchsiT6WoLQ62fwCoiHMCfXJzogtfru4ovY8tXKrjJ");
@@ -127,7 +124,6 @@ pub mod raindrops_matches {
         let system_program = &ctx.accounts.system_program;
         let payer_account = &ctx.accounts.payer.to_account_info();
         let new_size = args.resize as usize;
-
         if new_size > win_oracle_account.data.borrow().len() {
             let rent = Rent::get()?;
             let new_minimum_balance = rent.minimum_balance(new_size);
@@ -146,7 +142,6 @@ pub mod raindrops_matches {
             )?;
             win_oracle_account.realloc(new_size, false)?;
         }
-
         Ok(())
     }
 
@@ -984,16 +979,18 @@ pub struct LeaveMatch<'info> {
 #[derive(Accounts)]
 #[instruction(args: ResizeOracleArgs)]
 pub struct ResizeOracle<'info> {
-    /// CHECK: verified by address constraint
-    #[account(mut, address = match_instance.win_oracle)]
-    win_oracle: UncheckedAccount<'info>,
     #[account(mut, seeds=[PREFIX.as_bytes(), match_instance.win_oracle.as_ref()], bump=match_instance.bump)]
     match_instance: Account<'info, Match>,
+
+    /// CHECK: constrained to match_instance.win_oracle
+    #[account(mut, address = match_instance.win_oracle)]
+    win_oracle: UncheckedAccount<'info>,
     #[account(mut)]
     payer: Signer<'info>,
     system_program: Program<'info, System>,
     rent: Sysvar<'info, Rent>,
 }
+
 /// While not required to be an account owned by this program, we provide an easy
 /// set of endpoitns to create oracles using the program if you don't want to do it yourself.
 #[derive(Accounts)]

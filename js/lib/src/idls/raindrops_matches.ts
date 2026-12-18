@@ -39,12 +39,12 @@ export type RaindropsMatches = {
       "name": "resizeOracle",
       "accounts": [
         {
-          "name": "winOracle",
+          "name": "matchInstance",
           "isMut": true,
           "isSigner": false
         },
         {
-          "name": "matchInstance",
+          "name": "winOracle",
           "isMut": true,
           "isSigner": false
         },
@@ -1437,12 +1437,12 @@ export const IDL: RaindropsMatches = {
       "name": "resizeOracle",
       "accounts": [
         {
-          "name": "winOracle",
+          "name": "matchInstance",
           "isMut": true,
           "isSigner": false
         },
         {
-          "name": "matchInstance",
+          "name": "winOracle",
           "isMut": true,
           "isSigner": false
         },

@@ -68,6 +68,12 @@ export interface CreateMatchAdditionalArgs {
   tokenTransfers: null | AnchorTokenDelta[];
 }
 
+export interface ResizeOracleArgs {
+  seed: string;
+  authority: web3.PublicKey;
+  resize: BN;
+}
+
 export interface CreateOrUpdateOracleArgs {
   seed: string;
   authority: web3.PublicKey;
@@ -75,12 +81,6 @@ export interface CreateOrUpdateOracleArgs {
   finalized: boolean;
   tokenTransferRoot: null;
   tokenTransfers: AnchorTokenDelta[] | null;
-}
-
-export interface ResizeOracleArgs {
-  seed: string;
-  authority: web3.PublicKey;
-  resize: BN;
 }
 
 export interface DrainMatchArgs {}
