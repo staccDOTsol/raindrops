@@ -3,13 +3,15 @@ pub mod utils;
 use crate::utils::{
     assert_builder_must_be_holder_check, assert_is_ata, assert_keys_equal, assert_metadata_valid,
     assert_mint_authority_matches_mint, assert_permissiveness_access,
-    assert_valid_item_settings_for_edition_type, close_token_account, get_item_usage,
+    assert_valid_item_settings_for_edition_type, check_data_for_duplicate_item_effects,
+    close_token_account, get_item_usage, get_item_usage_and_item_usage_state,
     is_namespace_program_caller, propagate_item_class_data_fields_to_item_data, sighash,
     spl_token_burn, spl_token_mint_to, spl_token_transfer, transfer_mint_authority,
     update_item_class_with_inherited_information, verify, verify_and_affect_item_state_update,
     verify_component, verify_cooldown, write_data, AssertPermissivenessAccessArgs,
-    GetItemUsageArgs, TokenBurnParams, TokenTransferParams, TransferMintAuthorityArgs,
-    VerifyAndAffectItemStateUpdateArgs, VerifyComponentArgs, VerifyCooldownArgs,
+    GetItemUsageAndItemUsageStateArgs, GetItemUsageArgs, TokenBurnParams, TokenTransferParams,
+    TransferMintAuthorityArgs, VerifyAndAffectItemStateUpdateArgs, VerifyComponentArgs,
+    VerifyCooldownArgs,
 };
 use anchor_lang::{
     prelude::*,
@@ -17,15 +19,20 @@ use anchor_lang::{
         instruction::Instruction, program::invoke, program_option::COption, sysvar,
         sysvar::instructions::get_instruction_relative,
     },
-    AnchorDeserialize, AnchorSerialize, Discriminator,
 };
-anchor_lang::declare_id!("itemX1XWs9dK8T2Zca4vEEPfCAhRc7yvYFntPjTTVx6");
 use anchor_spl::token::{Mint, Token, TokenAccount};
 use arrayref::array_ref;
 use std::str::FromStr;
+
+pub mod instructions;
+pub mod state;
+pub use instructions::*;
+
+anchor_lang::declare_id!("itemX1XWs9dK8T2Zca4vEEPfCAhRc7yvYFntPjTTVx6");
+
 pub const PREFIX: &str = "item";
 pub const MARKER: &str = "marker";
-pub const PLAYER_ID: &str = "p1exdMJcjVao65QdewkaZRUnU6VPSXhus9n2GzWfh98";
+pub const PLAYER_ID: &str = "p1ay5K7mcAZUkzR1ArMLCCQ6C58ULUt7SUi7puGEWc1";
 pub const NAMESPACE_ID: &str = "nameAxQRRBnd4kLfsVoZBBXfrByZdZTkh8mULLxLyqV";
 pub const STAKING_ID: &str = "stk9HFnKhZN2PZjnn5C4wTzmeiAEgsDkbqnHkNjX1Z4";
 
@@ -194,11 +201,13 @@ pub struct BeginItemActivationArgs {
     pub class_index: u64,
     pub index: u64,
     pub item_class_mint: Pubkey,
+    pub item_mint: Pubkey,
     // How much space to use for the item marker
     pub item_marker_space: u8,
     pub usage_permissiveness_to_use: Option<PermissivenessType>,
     pub amount: u64,
     pub usage_index: u16,
+    pub target: Option<Pubkey>,
     // Use this if using roots
     pub usage_info: Option<UsageInfo>,
 }
@@ -260,15 +269,13 @@ pub struct UpdateValidForUseIfWarmupPassedArgs {
 #[derive(AnchorSerialize, AnchorDeserialize, Clone)]
 pub struct EndItemActivationArgs {
     pub item_class_mint: Pubkey,
-    pub item_mint: Pubkey,
     pub usage_permissiveness_to_use: Option<PermissivenessType>,
     pub usage_index: u16,
     pub index: u64,
     pub class_index: u64,
     pub amount: u64,
     // Required if using roots
-    pub usage_proof: Option<Vec<[u8; 32]>>,
-    pub usage: Option<ItemUsage>,
+    pub usage_info: Option<CraftUsageInfo>,
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone)]
@@ -280,9 +287,12 @@ pub struct UpdateTokensStakedArgs {
 }
 
 #[program]
-pub mod item {
+pub mod raindrops_item {
 
     use std::borrow::Borrow;
+
+    use crate::utils::{cache_namespace, join_to_namespace, leave_namespace, uncache_namespace};
+    use anchor_lang::Discriminator;
 
     use super::*;
 
@@ -310,6 +320,7 @@ pub mod item {
         let parent = &ctx.accounts.parent;
         let ed = edition.to_account_info();
         msg!("1");
+
         let edition_option = if edition.data_len() > 0 {
             Some(&ed)
         } else {
@@ -337,6 +348,24 @@ pub mod item {
             &item_mint.key(),
         )?;
         msg!("2");
+
+        msg!("namespaces");
+        if desired_namespace_array_size > 0 {
+            let mut namespace_arr = vec![];
+
+            for _n in 0..desired_namespace_array_size {
+                namespace_arr.push(NamespaceAndIndex {
+                    namespace: anchor_lang::solana_program::system_program::id(),
+                    index: None,
+                    inherited: InheritanceState::NotInherited,
+                });
+            }
+
+            item_class.namespaces = Some(namespace_arr);
+        } else {
+            item_class.namespaces = None
+        }
+
         let parent_info = parent.to_account_info();
         if !parent.data_is_empty()
             && parent_info.owner == ctx.program_id
@@ -357,6 +386,7 @@ pub mod item {
                 class_index: parent_of_parent_class_index,
                 index: parent_class_index.unwrap(),
                 account_mint: None,
+                allowed_delegate: None,
             })?;
 
             item_class.parent = Some(parent.key());
@@ -387,6 +417,7 @@ pub mod item {
                 class_index: parent_of_parent_class_index,
                 index: class_index,
                 account_mint: Some(&item_mint.key()),
+                allowed_delegate: None,
             })?;
         }
 
@@ -403,7 +434,9 @@ pub mod item {
 
         msg!("store_mint");
         if store_mint {
+            msg!("Storing the mint.");
             item_class.mint = Some(item_mint.key());
+            item_class.index = Some(class_index);
         }
 
         msg!("namespaces");
@@ -423,6 +456,8 @@ pub mod item {
             item_class.namespaces = None
         }
 
+        msg!("check_data_for_duplicate_item_effects");
+        check_data_for_duplicate_item_effects(&item_class_data)?;
         msg!("write_data");
         write_data(item_class, &item_class_data)?;
 
@@ -450,18 +485,17 @@ pub mod item {
 
         msg!("assert_permissiveness_access check");
         let mut new_item_class_data = if let Some(icd) = item_class_data {
-            if !ctx.remaining_accounts.is_empty() {
-                assert_permissiveness_access(AssertPermissivenessAccessArgs {
-                    program_id: ctx.program_id,
-                    given_account: &item_class.to_account_info(),
-                    remaining_accounts: ctx.remaining_accounts,
-                    permissiveness_to_use: &update_permissiveness_to_use,
-                    permissiveness_array: &original_item_class_data.settings.update_permissiveness,
-                    index: class_index,
-                    class_index: parent_class_index,
-                    account_mint: Some(&item_mint.key()),
-                })?;
-            }
+            assert_permissiveness_access(AssertPermissivenessAccessArgs {
+                program_id: ctx.program_id,
+                given_account: &item_class.to_account_info(),
+                remaining_accounts: ctx.remaining_accounts,
+                permissiveness_to_use: &update_permissiveness_to_use,
+                permissiveness_array: &original_item_class_data.settings.update_permissiveness,
+                index: class_index,
+                class_index: parent_class_index,
+                account_mint: Some(&item_mint.key()),
+                allowed_delegate: None,
+            })?;
 
             icd
         } else {
@@ -488,6 +522,8 @@ pub mod item {
             return Err(error!(ErrorCode::ExpectedParent));
         }
 
+        msg!("check_data_for_duplicate_item_effects");
+        check_data_for_duplicate_item_effects(&new_item_class_data)?;
         write_data(item_class, &new_item_class_data)?;
         Ok(())
     }
@@ -518,9 +554,13 @@ pub mod item {
             index: class_index,
             class_index: parent_class_index,
             account_mint: Some(&item_class_mint.key()),
+            allowed_delegate: None,
         })?;
 
-        require!(item_class.existing_children == 0, ChildrenStillExist);
+        require!(
+            item_class.existing_children == 0,
+            ErrorCode::ChildrenStillExist
+        );
 
         if !parent.data_is_empty() && parent.to_account_info().owner == ctx.program_id {
             let mut parent_deserialized: Account<'_, ItemClass> =
@@ -563,7 +603,7 @@ pub mod item {
 
         assert_permissiveness_access(AssertPermissivenessAccessArgs {
             program_id: ctx.program_id,
-            given_account: &item_class.to_account_info(),
+            given_account: &item.to_account_info(),
             remaining_accounts: ctx.remaining_accounts,
             permissiveness_to_use: &update_permissiveness_to_use,
             permissiveness_array: &item_class
@@ -573,9 +613,10 @@ pub mod item {
             index,
             class_index: Some(class_index),
             account_mint: Some(&item_mint.key()),
+            allowed_delegate: None,
         })?;
 
-        require!(item.tokens_staked == 0, UnstakeTokensFirst);
+        require!(item.tokens_staked == 0, ErrorCode::UnstakeTokensFirst);
 
         item_class.existing_children = item_class
             .existing_children
@@ -633,6 +674,7 @@ pub mod item {
             &new_item_token.to_account_info(),
             &new_item_token_holder.key(),
             &new_item_mint.key(),
+            None,
         )?;
         msg!("edition");
         let edition_option = if new_item_edition.data_len() > 0 {
@@ -647,13 +689,16 @@ pub mod item {
                     let mut borrowed_data = ed.data.borrow_mut();
                     let data: &mut [u8] = *borrowed_data;
                     require!(
-                        data[0] == metaplex_token_metadata::state::Key::EditionV1 as u8,
-                        MustBeChild
+                        data[0] == mpl_token_metadata::state::Key::EditionV1 as u8,
+                        ErrorCode::MustBeChild
                     );
                     let parent = array_ref![data, 1, 32];
                     let parent_key = Pubkey::new_from_array(*parent);
 
-                    require!(parent_key == item_class_metadata.key(), MustBeChild);
+                    require!(
+                        parent_key == item_class_metadata.key(),
+                        ErrorCode::MustBeChild
+                    );
 
                     // Make sure they arent lying about the metadata
                     assert_metadata_valid(item_class_metadata, None, &item_class_mint)?;
@@ -661,20 +706,31 @@ pub mod item {
             }
             Some(&ed)
         } else {
-            let mint_authority_info = &ctx.remaining_accounts[ctx.remaining_accounts.len() - 2];
-            let token_program_info = &ctx.remaining_accounts[ctx.remaining_accounts.len() - 1];
-            assert_keys_equal(*token_program_info.key, spl_token::id())?;
-            assert_mint_authority_matches_mint(&new_item_mint.mint_authority, mint_authority_info)?;
-            // give minting for the item to the item's class since we will need it
-            // to produce the fungible tokens when completed. Can also then be reused.
-            if mint_authority_info.key != &item_class.key() {
-                transfer_mint_authority(TransferMintAuthorityArgs {
-                    item_class_key: &item_class.key(),
-                    item_class_info: &item_class_info,
-                    mint_authority_info,
-                    token_program_info,
-                    mint: new_item_mint,
-                })?;
+            if let anchor_lang::solana_program::program_option::COption::Some(ma) =
+                new_item_mint.mint_authority
+            {
+                if ma != item_class.key() {
+                    let mint_authority_info =
+                        &ctx.remaining_accounts[ctx.remaining_accounts.len() - 2];
+                    let token_program_info =
+                        &ctx.remaining_accounts[ctx.remaining_accounts.len() - 1];
+                    assert_keys_equal(*token_program_info.key, spl_token::id())?;
+                    assert_mint_authority_matches_mint(
+                        &new_item_mint.mint_authority,
+                        mint_authority_info,
+                    )?;
+                    // give minting for the item to the item's class since we will need it
+                    // to produce the fungible tokens when completed. Can also then be reused.
+                    transfer_mint_authority(TransferMintAuthorityArgs {
+                        item_class_key: &item_class.key(),
+                        item_class_info: &item_class_info,
+                        mint_authority_info,
+                        token_program_info,
+                        mint: new_item_mint,
+                    })?;
+                }
+            } else {
+                return Err(ErrorCode::MintAuthorityRequiredForSFTs.into());
             }
             None
         };
@@ -702,6 +758,7 @@ pub mod item {
             index: class_index,
             class_index: parent_class_index,
             account_mint: Some(&item_class_mint),
+            allowed_delegate: None,
         })?;
         msg!("success");
 
@@ -759,10 +816,14 @@ pub mod item {
             index: class_index,
             class_index: parent_class_index,
             account_mint: Some(&item_class_mint),
+            allowed_delegate: None,
         })?;
-        require!(!item_escrow.deactivated, DeactivatedItemEscrow);
+        require!(!item_escrow.deactivated, ErrorCode::DeactivatedItemEscrow);
 
-        require!(item_escrow.build_began.is_none(), BuildPhaseAlreadyStarted);
+        require!(
+            item_escrow.build_began.is_none(),
+            ErrorCode::BuildPhaseAlreadyStarted
+        );
 
         let chosen_component = verify_component(VerifyComponentArgs {
             item_class,
@@ -776,7 +837,7 @@ pub mod item {
 
         if let Some(time) = chosen_component.time_to_build {
             if let Some(already_set_time) = item_escrow.time_to_build {
-                require!(time == already_set_time, TimeToBuildMismatch)
+                require!(time == already_set_time, ErrorCode::TimeToBuildMismatch)
             } else {
                 item_escrow.time_to_build = chosen_component.time_to_build;
             }
@@ -798,7 +859,7 @@ pub mod item {
 
         require!(
             chosen_component.class_index == craft_item_class_index,
-            CraftClassIndexMismatch
+            ErrorCode::CraftClassIndexMismatch
         );
 
         let total_amount_required = chosen_component
@@ -813,7 +874,7 @@ pub mod item {
 
             require!(
                 amount_remaining >= amount_to_contribute_from_this_contributor,
-                GivingTooMuch
+                ErrorCode::GivingTooMuch
             );
 
             if chosen_component.condition == ComponentCondition::Consumed
@@ -847,10 +908,13 @@ pub mod item {
             // to truly make it work and avoid workarounds. This means while you can technically have a fungible
             // be absence, the user must find and burn all tokens to get this condition satisfied.
 
-            require!(craft_item_token_mint.supply == 0, BalanceNeedsToBeZero);
+            require!(
+                craft_item_token_mint.supply == 0,
+                ErrorCode::BalanceNeedsToBeZero
+            );
             require!(
                 amount_to_contribute_from_this_contributor == 0,
-                BalanceNeedsToBeZero
+                ErrorCode::BalanceNeedsToBeZero
             );
         }
 
@@ -905,9 +969,10 @@ pub mod item {
             index: class_index,
             class_index: parent_class_index,
             account_mint: Some(&item_class_mint),
+            allowed_delegate: None,
         })?;
         msg!("not item_escrow_deactivated and verify_component");
-        require!(item_escrow.deactivated, NotDeactivated);
+        require!(item_escrow.deactivated, ErrorCode::NotDeactivated);
 
         let chosen_component = verify_component(VerifyComponentArgs {
             item_class,
@@ -1026,11 +1091,15 @@ pub mod item {
             index: class_index,
             class_index: parent_class_index,
             account_mint: Some(&item_class_mint),
+            allowed_delegate: None,
         })?;
 
-        require!(!item_escrow.deactivated, DeactivatedItemEscrow);
+        require!(!item_escrow.deactivated, ErrorCode::DeactivatedItemEscrow);
 
-        require!(item_escrow.build_began.is_none(), BuildPhaseAlreadyStarted);
+        require!(
+            item_escrow.build_began.is_none(),
+            ErrorCode::BuildPhaseAlreadyStarted
+        );
 
         if let Some(components) = &item_class_data.config.components {
             let mut counter = 0;
@@ -1047,7 +1116,10 @@ pub mod item {
                     }
                 }
             } else {
-                require!(counter == item_escrow.step as usize, StillMissingComponents);
+                require!(
+                    counter == item_escrow.step as usize,
+                    ErrorCode::StillMissingComponents
+                );
             }
         } else if let Some(component_root) = &item_class_data.config.component_root {
             if let Some(en_proof) = end_node_proof {
@@ -1068,9 +1140,12 @@ pub mod item {
                         // and that the one you sent up matches that
                         require!(
                             verify(&en_proof, &component_root.root, node.0),
-                            InvalidProof
+                            ErrorCode::InvalidProof
                         );
-                        require!(total_s == item_escrow.step, StillMissingComponents);
+                        require!(
+                            total_s == item_escrow.step,
+                            ErrorCode::StillMissingComponents
+                        );
                     }
                 } else {
                     return Err(error!(ErrorCode::MissingMerkleInfo));
@@ -1109,11 +1184,14 @@ pub mod item {
         let new_item = &mut ctx.accounts.new_item;
         let new_item_mint = &ctx.accounts.new_item_mint;
         let new_item_token_holder = &ctx.accounts.new_item_token_holder;
+        let new_item_token = &ctx.accounts.new_item_token;
         let token_program = &ctx.accounts.token_program;
         let clock = &ctx.accounts.clock;
         let metadata = &ctx.accounts.new_item_metadata;
         let edition = &ctx.accounts.new_item_edition;
         let ed = edition.to_account_info();
+
+        msg!("new_item: {}", new_item.key());
 
         let CompleteItemEscrowBuildPhaseArgs {
             class_index,
@@ -1162,9 +1240,10 @@ pub mod item {
             index: class_index,
             class_index: parent_class_index,
             account_mint: Some(&item_class_mint),
+            allowed_delegate: None,
         })?;
 
-        require!(!item_escrow.deactivated, DeactivatedItemEscrow);
+        require!(!item_escrow.deactivated, ErrorCode::DeactivatedItemEscrow);
 
         if let Some(build_began) = item_escrow.build_began {
             if let Some(time_to_build) = item_escrow.time_to_build {
@@ -1208,7 +1287,7 @@ pub mod item {
                 .ok_or(ErrorCode::NumericalOverflowError)?;
         }
 
-        if amount_to_make > 1 {
+        if amount_to_make > 1 || edition_option.is_none() {
             // means it's a fungible mint, so we are minting the tokens, vs
             // an NFT which has been pre-minted already due to constraints on token metadata
             // time to mint!
@@ -1223,7 +1302,7 @@ pub mod item {
             msg!("spl_token_mint_to");
             spl_token_mint_to(
                 new_item_mint.to_account_info(),
-                new_item_token_holder.to_account_info(),
+                new_item_token.to_account_info(),
                 amount_to_make,
                 item_class.to_account_info(),
                 &signer_seeds,
@@ -1257,7 +1336,7 @@ pub mod item {
     ) -> Result<()> {
         let item_escrow = &mut ctx.accounts.item_escrow;
 
-        require!(!item_escrow.deactivated, AlreadyDeactivated);
+        require!(!item_escrow.deactivated, ErrorCode::AlreadyDeactivated);
 
         if item_escrow.step > 0 && item_escrow.build_began.is_none() {
             // It gets put up one higher than it can possibly be with last add.
@@ -1280,9 +1359,9 @@ pub mod item {
         let item_escrow = &mut ctx.accounts.item_escrow;
         let originator = &ctx.accounts.originator;
 
-        require!(item_escrow.deactivated, NotDeactivated);
+        require!(item_escrow.deactivated, ErrorCode::NotDeactivated);
 
-        require!(item_escrow.step == 0, NotEmptied);
+        require!(item_escrow.step == 0, ErrorCode::NotEmptied);
 
         let item_escrow_info = item_escrow.to_account_info();
         let snapshot: u64 = item_escrow_info.lamports();
@@ -1304,11 +1383,8 @@ pub mod item {
         let item_class = &ctx.accounts.item_class;
         let item = &mut ctx.accounts.item;
         let item_account = &ctx.accounts.item_account;
-        let item_mint = &ctx.accounts.item_mint;
-        let item_transfer_authority = &ctx.accounts.item_transfer_authority;
         let item_activation_marker = &mut ctx.accounts.item_activation_marker;
         let clock = &ctx.accounts.clock;
-        let token_program = &ctx.accounts.token_program;
         let validation_program = &ctx.accounts.validation_program;
 
         let BeginItemActivationArgs {
@@ -1318,29 +1394,34 @@ pub mod item {
             usage_index,
             class_index,
             item_class_mint,
+            item_mint,
             amount,
+            target,
             ..
         } = args;
 
-        require!(amount > 0, MustBeGreaterThanZero);
-        require!(item_account.amount >= amount, InsufficientBalance);
+        require!(amount > 0, ErrorCode::MustBeGreaterThanZero);
+        require!(
+            item_account.amount >= amount,
+            ErrorCode::InsufficientBalance
+        );
+        require!(
+            item_account.delegate.is_none(),
+            ErrorCode::AtaShouldNotHaveDelegate
+        );
 
         item_activation_marker.bump = *ctx.bumps.get("item_activation_marker").unwrap();
+        item_activation_marker.target = target;
 
-        if amount > 1 {
-            item_activation_marker.amount = Some(amount);
-        }
-
-        let (usage, usage_state) =
-            verify_and_affect_item_state_update(VerifyAndAffectItemStateUpdateArgs {
-                item,
-                item_class,
-                item_activation_marker,
-                usage_index,
-                usage_info: &mut usage_info,
-                unix_timestamp: clock.unix_timestamp as u64,
-            })?;
-
+        item_activation_marker.amount = amount;
+        let usage = verify_and_affect_item_state_update(VerifyAndAffectItemStateUpdateArgs {
+            item,
+            item_class,
+            item_activation_marker,
+            usage_index,
+            usage_info: &mut usage_info,
+            unix_timestamp: clock.unix_timestamp as u64,
+        })?;
         if let Some(validation) = usage.validation {
             let item_class_info = item_class.to_account_info();
             let item_info = item.to_account_info();
@@ -1378,7 +1459,6 @@ pub mod item {
                 &accounts,
             )?;
         }
-
         let mut perm_array = vec![];
         for permissiveness in &usage.usage_permissiveness {
             perm_array.push(Permissiveness {
@@ -1386,7 +1466,6 @@ pub mod item {
                 permissiveness_type: permissiveness.clone(),
             })
         }
-
         assert_permissiveness_access(AssertPermissivenessAccessArgs {
             program_id: ctx.program_id,
             given_account: &item.to_account_info(),
@@ -1396,27 +1475,8 @@ pub mod item {
             class_index: Some(class_index),
             index,
             account_mint: Some(&item_mint.key()),
+            allowed_delegate: None,
         })?;
-
-        if let ItemClassType::Consumable {
-            max_uses,
-            item_usage_type,
-            ..
-        } = &usage.item_class_type
-        {
-            if let Some(max) = max_uses {
-                if max <= &usage_state.uses && item_usage_type == &ItemUsageType::Destruction {
-                    spl_token_burn(TokenBurnParams {
-                        mint: item_mint.to_account_info(),
-                        source: item_account.to_account_info(),
-                        amount,
-                        authority: item_transfer_authority.to_account_info(),
-                        authority_signer_seeds: None,
-                        token_program: token_program.to_account_info(),
-                    })?;
-                }
-            }
-        };
 
         Ok(())
     }
@@ -1427,32 +1487,34 @@ pub mod item {
     ) -> Result<()> {
         let item_class = &ctx.accounts.item_class;
         let item = &mut ctx.accounts.item;
+        let item_mint = &mut ctx.accounts.item_mint;
         let item_activation_marker = &mut ctx.accounts.item_activation_marker;
+        let item_account = &ctx.accounts.item_account;
+        let item_transfer_authority = &ctx.accounts.item_transfer_authority;
+        let token_program = &ctx.accounts.token_program;
         let receiver = &mut ctx.accounts.receiver;
 
         require!(
             item_activation_marker.valid_for_use,
-            ItemActivationNotValidYet
+            ErrorCode::ItemActivationNotValidYet
         );
 
         let EndItemActivationArgs {
             usage_permissiveness_to_use,
             index,
             usage_index,
-            usage_proof,
-            usage,
+            usage_info,
             class_index,
-            item_mint,
             ..
         } = args;
 
-        msg!("get_item_usage");
-        let item_usage = get_item_usage(GetItemUsageArgs {
-            item_class,
-            usage_index,
-            usage_proof,
-            usage,
-        })?;
+        let (item_usage, usage_state) =
+            get_item_usage_and_item_usage_state(GetItemUsageAndItemUsageStateArgs {
+                item,
+                item_class,
+                usage_index,
+                usage_info: &usage_info,
+            })?;
 
         let mut perm_array = vec![];
         for permissiveness in &item_usage.usage_permissiveness {
@@ -1462,7 +1524,6 @@ pub mod item {
             })
         }
 
-        msg!("assert_permissiveness_access");
         assert_permissiveness_access(AssertPermissivenessAccessArgs {
             program_id: ctx.program_id,
             given_account: &item.to_account_info(),
@@ -1472,7 +1533,30 @@ pub mod item {
             index,
             class_index: Some(class_index),
             account_mint: Some(&item_mint.key()),
+            allowed_delegate: Some(&item_transfer_authority.key()),
         })?;
+
+        if let ItemClassType::Consumable {
+            max_uses,
+            item_usage_type,
+            ..
+        } = &item_usage.item_class_type
+        {
+            if let Some(max) = max_uses {
+                if max <= &usage_state.uses && item_usage_type == &ItemUsageType::Destruction {
+                    msg!("1");
+                    spl_token_burn(TokenBurnParams {
+                        mint: item_mint.to_account_info(),
+                        source: item_account.to_account_info(),
+                        amount: item_activation_marker.amount,
+                        authority: item_transfer_authority.to_account_info(),
+                        authority_signer_seeds: None,
+                        token_program: token_program.to_account_info(),
+                    })?;
+                    msg!("2");
+                }
+            }
+        };
 
         let item_activation_marker_info = item_activation_marker.to_account_info();
         let snapshot: u64 = item_activation_marker_info.lamports();
@@ -1619,8 +1703,14 @@ pub mod item {
                             &AnchorSerialize::try_to_vec(&state)?,
                         ]);
                         // Since these states were not altered by activation, they should be in both.
-                        require!(verify(proof, &usage_state_root.root, node.0), InvalidProof);
-                        require!(verify(new_proof, &new_root, node.0), InvalidProof);
+                        require!(
+                            verify(proof, &usage_state_root.root, node.0),
+                            ErrorCode::InvalidProof
+                        );
+                        require!(
+                            verify(new_proof, &new_root, node.0),
+                            ErrorCode::InvalidProof
+                        );
 
                         if state
                             .index
@@ -1644,7 +1734,7 @@ pub mod item {
 
                 if pc.states_proven >= pc.states_required {
                     item.data.usage_state_root = Some(Root {
-                        inherited: usage_state_root.inherited.clone(),
+                        inherited: usage_state_root.inherited,
                         root: pc.new_state_root,
                     });
 
@@ -1679,142 +1769,166 @@ pub mod item {
         Ok(())
     }
 
-    pub fn item_class_join_namespace<'a, 'b, 'c, 'info>(
-        ctx: Context<'a, 'b, 'c, 'info, ItemClassJoinNamespace<'info>>,
+    pub fn item_artifact_join_namespace<'a, 'b, 'c, 'info>(
+        ctx: Context<'a, 'b, 'c, 'info, ItemArtifactJoinNamespace<'info>>,
     ) -> Result<()> {
         if !is_namespace_program_caller(&ctx.accounts.instructions.to_account_info()) {
             return Err(error!(ErrorCode::UnauthorizedCaller));
         }
 
-        let item_class = &mut ctx.accounts.item_class;
-
-        let namespaces = match item_class.namespaces.clone() {
-            Some(namespaces) => namespaces,
-            None => return Err(error!(ErrorCode::FailedToJoinNamespace)),
+        if let Ok(item_class) = &mut Account::<'_, ItemClass>::try_from(&ctx.accounts.item_artifact)
+        {
+            let new_namespaces = join_to_namespace(
+                item_class.namespaces.clone().unwrap(),
+                ctx.accounts.namespace.key(),
+            )?;
+            item_class.namespaces = Some(new_namespaces);
+            item_class.exit(&crate::id())?;
         };
 
-        let mut joined = false;
-        let mut new_namespaces = vec![];
-        for mut ns in namespaces {
-            if ns.namespace == anchor_lang::solana_program::system_program::id() && !joined {
-                ns.namespace = ctx.accounts.namespace.key();
-                ns.index = None;
-                ns.inherited = InheritanceState::NotInherited;
-                joined = true;
-                new_namespaces.push(ns);
-            } else {
-                new_namespaces.push(ns);
-            }
-        }
-        if !joined {
-            return Err(error!(ErrorCode::FailedToJoinNamespace));
-        }
-        item_class.namespaces = Some(new_namespaces);
+        if let Ok(item) = &mut Account::<'_, Item>::try_from(&ctx.accounts.item_artifact) {
+            let new_namespaces = join_to_namespace(
+                item.namespaces.clone().unwrap(),
+                ctx.accounts.namespace.key(),
+            )?;
+            item.namespaces = Some(new_namespaces);
+            item.exit(&crate::id())?;
+        };
+
+        if let Ok(item_escrow) =
+            &mut Account::<'_, ItemEscrow>::try_from(&ctx.accounts.item_artifact)
+        {
+            let new_namespaces = join_to_namespace(
+                item_escrow.namespaces.clone().unwrap(),
+                ctx.accounts.namespace.key(),
+            )?;
+            item_escrow.namespaces = Some(new_namespaces);
+            item_escrow.exit(&crate::id())?;
+        };
 
         Ok(())
     }
 
-    pub fn item_class_leave_namespace<'a, 'b, 'c, 'info>(
-        ctx: Context<'a, 'b, 'c, 'info, ItemClassLeaveNamespace<'info>>,
+    pub fn item_artifact_leave_namespace<'a, 'b, 'c, 'info>(
+        ctx: Context<'a, 'b, 'c, 'info, ItemArtifactLeaveNamespace<'info>>,
     ) -> Result<()> {
         if !is_namespace_program_caller(&ctx.accounts.instructions.to_account_info()) {
             return Err(error!(ErrorCode::UnauthorizedCaller));
         }
 
-        let item_class = &mut ctx.accounts.item_class;
-
-        let namespaces = match item_class.namespaces.clone() {
-            Some(namespaces) => namespaces,
-            None => return Err(error!(ErrorCode::FailedToLeaveNamespace)),
+        if let Ok(item_class) = &mut Account::<'_, ItemClass>::try_from(&ctx.accounts.item_artifact)
+        {
+            let new_namespaces = leave_namespace(
+                item_class.namespaces.clone().unwrap(),
+                ctx.accounts.namespace.key(),
+            )?;
+            item_class.namespaces = Some(new_namespaces);
+            item_class.exit(&crate::id())?;
         };
 
-        let mut left = false;
-        let mut new_namespaces = vec![];
-        for mut ns in namespaces {
-            if ns.namespace == ctx.accounts.namespace.key() && !left {
-                // if the artifact is still cached, error
-                if ns.index != None {
-                    return Err(error!(ErrorCode::FailedToLeaveNamespace));
-                };
-                ns.namespace = anchor_lang::solana_program::system_program::id();
-                ns.inherited = InheritanceState::NotInherited;
-                left = true;
-                new_namespaces.push(ns);
-            } else {
-                new_namespaces.push(ns);
-            }
-        }
-        if !left {
-            return Err(error!(ErrorCode::FailedToLeaveNamespace));
-        }
-        item_class.namespaces = Some(new_namespaces);
+        if let Ok(item) = &mut Account::<'_, Item>::try_from(&ctx.accounts.item_artifact) {
+            let new_namespaces = leave_namespace(
+                item.namespaces.clone().unwrap(),
+                ctx.accounts.namespace.key(),
+            )?;
+            item.namespaces = Some(new_namespaces);
+            item.exit(&crate::id())?;
+        };
+
+        if let Ok(item_escrow) =
+            &mut Account::<'_, ItemEscrow>::try_from(&ctx.accounts.item_artifact)
+        {
+            let new_namespaces = leave_namespace(
+                item_escrow.namespaces.clone().unwrap(),
+                ctx.accounts.namespace.key(),
+            )?;
+            item_escrow.namespaces = Some(new_namespaces);
+            item_escrow.exit(&crate::id())?;
+        };
 
         Ok(())
     }
 
-    pub fn item_class_cache_namespace<'a, 'b, 'c, 'info>(
-        ctx: Context<'a, 'b, 'c, 'info, ItemClassCacheNamespace<'info>>,
+    pub fn item_artifact_cache_namespace<'a, 'b, 'c, 'info>(
+        ctx: Context<'a, 'b, 'c, 'info, ItemArtifactCacheNamespace<'info>>,
         page: u64,
     ) -> Result<()> {
         if !is_namespace_program_caller(&ctx.accounts.instructions.to_account_info()) {
             return Err(error!(ErrorCode::UnauthorizedCaller));
         }
 
-        let item_class = &mut ctx.accounts.item_class;
-
-        let namespaces = match item_class.namespaces.clone() {
-            Some(namespaces) => namespaces,
-            None => return Err(error!(ErrorCode::FailedToCache)),
+        if let Ok(item_class) = &mut Account::<'_, ItemClass>::try_from(&ctx.accounts.item_artifact)
+        {
+            let new_namespaces = cache_namespace(
+                item_class.namespaces.clone().unwrap(),
+                ctx.accounts.namespace.key(),
+                page,
+            )?;
+            item_class.namespaces = Some(new_namespaces);
+            item_class.exit(&crate::id())?;
         };
 
-        let mut cached = false;
-        let mut new_namespaces = vec![];
-        for mut ns in namespaces {
-            if ns.namespace == ctx.accounts.namespace.key() && !cached {
-                ns.index = Some(page);
-                cached = true;
-                new_namespaces.push(ns);
-            } else {
-                new_namespaces.push(ns);
-            }
-        }
-        if !cached {
-            return Err(error!(ErrorCode::FailedToCache));
-        }
-        item_class.namespaces = Some(new_namespaces);
+        if let Ok(item) = &mut Account::<'_, Item>::try_from(&ctx.accounts.item_artifact) {
+            let new_namespaces = cache_namespace(
+                item.namespaces.clone().unwrap(),
+                ctx.accounts.namespace.key(),
+                page,
+            )?;
+            item.namespaces = Some(new_namespaces);
+            item.exit(&crate::id())?;
+        };
+
+        if let Ok(item_escrow) =
+            &mut Account::<'_, ItemEscrow>::try_from(&ctx.accounts.item_artifact)
+        {
+            let new_namespaces = cache_namespace(
+                item_escrow.namespaces.clone().unwrap(),
+                ctx.accounts.namespace.key(),
+                page,
+            )?;
+            item_escrow.namespaces = Some(new_namespaces);
+            item_escrow.exit(&crate::id())?;
+        };
 
         Ok(())
     }
 
-    pub fn item_class_uncache_namespace<'a, 'b, 'c, 'info>(
-        ctx: Context<'a, 'b, 'c, 'info, ItemClassUnCacheNamespace<'info>>,
+    pub fn item_artifact_uncache_namespace<'a, 'b, 'c, 'info>(
+        ctx: Context<'a, 'b, 'c, 'info, ItemArtifactUncacheNamespace<'info>>,
     ) -> Result<()> {
         if !is_namespace_program_caller(&ctx.accounts.instructions.to_account_info()) {
             return Err(error!(ErrorCode::UnauthorizedCaller));
         }
 
-        let item_class = &mut ctx.accounts.item_class;
-
-        let namespaces = match item_class.namespaces.clone() {
-            Some(namespaces) => namespaces,
-            None => return Err(error!(ErrorCode::FailedToUncache)),
+        if let Ok(item_class) = &mut Account::<'_, ItemClass>::try_from(&ctx.accounts.item_artifact)
+        {
+            let new_namespaces = uncache_namespace(
+                item_class.namespaces.clone().unwrap(),
+                ctx.accounts.namespace.key(),
+            )?;
+            item_class.namespaces = Some(new_namespaces);
+            item_class.exit(&crate::id())?;
         };
 
-        let mut uncached = false;
-        let mut new_namespaces = vec![];
-        for mut ns in namespaces {
-            if ns.namespace == ctx.accounts.namespace.key() && !uncached {
-                ns.index = None;
-                uncached = true;
-                new_namespaces.push(ns);
-            } else {
-                new_namespaces.push(ns);
-            }
-        }
-        if !uncached {
-            return Err(error!(ErrorCode::FailedToUncache));
-        }
-        item_class.namespaces = Some(new_namespaces);
+        if let Ok(item) = &mut Account::<'_, Item>::try_from(&ctx.accounts.item_artifact) {
+            let new_namespaces = uncache_namespace(
+                item.namespaces.clone().unwrap(),
+                ctx.accounts.namespace.key(),
+            )?;
+            item.namespaces = Some(new_namespaces);
+            item.exit(&crate::id())?;
+        };
+
+        if let Ok(item_escrow) =
+            &mut Account::<'_, ItemEscrow>::try_from(&ctx.accounts.item_artifact)
+        {
+            let new_namespaces = uncache_namespace(
+                item_escrow.namespaces.clone().unwrap(),
+                ctx.accounts.namespace.key(),
+            )?;
+            item_escrow.namespaces = Some(new_namespaces);
+            item_escrow.exit(&crate::id())?;
+        };
 
         Ok(())
     }
@@ -1847,6 +1961,89 @@ pub mod item {
         }
 
         Ok(())
+    }
+
+    pub fn create_item_class_v1(
+        ctx: Context<CreateItemClassV1>,
+        args: CreateItemClassV1Args,
+    ) -> Result<()> {
+        create_item_class_v1::handler(ctx, args)
+    }
+
+    pub fn create_recipe(ctx: Context<CreateRecipe>, args: CreateRecipeArgs) -> Result<()> {
+        create_recipe::handler(ctx, args)
+    }
+
+    pub fn add_item_to_item_class(ctx: Context<AddItemToItemClass>) -> Result<()> {
+        add_item_to_item_class::handler(ctx)
+    }
+
+    pub fn start_build(ctx: Context<StartBuild>, args: StartBuildArgs) -> Result<()> {
+        start_build::handler(ctx, args)
+    }
+
+    pub fn add_ingredient_pnft(ctx: Context<AddIngredientPNft>) -> Result<()> {
+        add_ingredient_pnft::handler(ctx)
+    }
+
+    pub fn add_ingredient_spl(
+        ctx: Context<AddIngredientSpl>,
+        args: AddIngredientSplArgs,
+    ) -> Result<()> {
+        add_ingredient_spl::handler(ctx, args)
+    }
+
+    pub fn verify_ingredient<'a, 'b, 'c, 'info>(
+        ctx: Context<'a, 'b, 'c, 'info, VerifyIngredient<'info>>,
+        args: VerifyIngredientArgs,
+    ) -> Result<()> {
+        verify_ingredient::handler(ctx, args)
+    }
+
+    pub fn verify_ingredient_test<'a, 'b, 'c, 'info>(
+        ctx: Context<'a, 'b, 'c, 'info, VerifyIngredientTest<'info>>,
+        args: VerifyIngredientTestArgs,
+    ) -> Result<()> {
+        verify_ingredient_test::handler(ctx, args)
+    }
+
+    pub fn receive_item(ctx: Context<ReceiveItem>) -> Result<()> {
+        receive_item::handler(ctx)
+    }
+
+    pub fn complete_build<'a, 'b, 'c, 'info>(
+        ctx: Context<'a, 'b, 'c, 'info, CompleteBuild<'info>>,
+        args: CompleteBuildArgs,
+    ) -> Result<()> {
+        complete_build::handler(ctx, args)
+    }
+
+    pub fn apply_build_effect(ctx: Context<ApplyBuildEffect>) -> Result<()> {
+        apply_build_effect::handler(ctx)
+    }
+
+    pub fn return_ingredient_pnft(ctx: Context<ReturnIngredientPNft>) -> Result<()> {
+        return_ingredient_pnft::handler(ctx)
+    }
+
+    pub fn return_ingredient_spl(ctx: Context<ReturnIngredientSpl>) -> Result<()> {
+        return_ingredient_spl::handler(ctx)
+    }
+
+    pub fn destroy_ingredient_spl(ctx: Context<DestroyIngredientSpl>) -> Result<()> {
+        destroy_ingredient_spl::handler(ctx)
+    }
+
+    pub fn destroy_ingredient_pnft(ctx: Context<DestroyIngredientPNft>) -> Result<()> {
+        destroy_ingredient_pnft::handler(ctx)
+    }
+
+    pub fn close_build(ctx: Context<CloseBuild>) -> Result<()> {
+        close_build::handler(ctx)
+    }
+
+    pub fn add_payment(ctx: Context<AddPayment>) -> Result<()> {
+        add_payment::handler(ctx)
     }
 }
 
@@ -1884,6 +2081,7 @@ pub struct CreateItemClass<'info> {
         constraint=args.space as usize >= MIN_ITEM_CLASS_SIZE
     )]
     item_class: Account<'info, ItemClass>,
+    #[account(mut)]
     item_mint: Account<'info, Mint>,
     ///CHECK: TODO
     metadata: UncheckedAccount<'info>,
@@ -1929,9 +2127,17 @@ pub struct CreateItemEscrow<'info> {
         bump=item_class.bump
     )]
     item_class: Box<Account<'info, ItemClass>>,
+
+    /// CHECK: TODO
     item_class_metadata: UncheckedAccount<'info>,
+
+    #[account(mut)]
     new_item_mint: Box<Account<'info, Mint>>,
+
+    /// CHECK: TODO
     new_item_metadata: UncheckedAccount<'info>,
+
+    /// CHECK: TODO
     new_item_edition: UncheckedAccount<'info>,
     #[account(
         init,
@@ -1955,7 +2161,8 @@ pub struct CreateItemEscrow<'info> {
         constraint=new_item_token.mint == new_item_mint.key() && new_item_token.owner == new_item_token_holder.key()
     )]
     new_item_token: Box<Account<'info, TokenAccount>>,
-    // may be required signer if builder must be holder in item class is true
+
+    /// CHECK: may be required signer if builder must be holder in item class is true
     new_item_token_holder: UncheckedAccount<'info>,
     #[account(mut)]
     payer: Signer<'info>,
@@ -2010,7 +2217,7 @@ pub struct AddCraftItemToEscrow<'info> {
         constraint=new_item_token.mint == args.new_item_mint && new_item_token.owner == new_item_token_holder.key()
     )]
     new_item_token: Box<Account<'info, TokenAccount>>,
-    // may be required signer if builder must be holder in item class is true
+    /// CHECK: may be required signer if builder must be holder in item class is true
     new_item_token_holder: UncheckedAccount<'info>,
     // cant be stolen to a different craft item token account due to seed by token key
     #[account(
@@ -2114,14 +2321,15 @@ pub struct RemoveCraftItemFromEscrow<'info> {
         ],
         bump
     )]
+    /// CHECK: seed check
     craft_item_counter: UncheckedAccount<'info>,
     #[account(
         constraint=new_item_token.mint == args.new_item_mint && new_item_token.owner == new_item_token_holder.key()
     )]
     new_item_token: Box<Account<'info, TokenAccount>>,
-    // may be required signer if builder must be holder in item class is true
+    /// CHECK: may be required signer if builder must be holder in item class is true
     new_item_token_holder: UncheckedAccount<'info>,
-    // cant be stolen to a different craft item token account due to seed by token key
+    /// CHECK: cant be stolen to a different craft item token account due to seed by token key
     #[account(
         mut,
         seeds=[
@@ -2248,7 +2456,7 @@ pub struct StartItemEscrowBuildPhase<'info> {
         constraint=new_item_token.mint == args.new_item_mint && new_item_token.owner == new_item_token_holder.key()
     )]
     new_item_token: Account<'info, TokenAccount>,
-    // may be required signer if builder must be holder in item class is true
+    /// CHECK: may be required signer if builder must be holder in item class is true
     new_item_token_holder: UncheckedAccount<'info>,
     clock: Sysvar<'info, Clock>,
     // See the [COMMON REMAINING ACCOUNTS] ctrl f for this
@@ -2282,8 +2490,13 @@ pub struct CompleteItemEscrowBuildPhase<'info> {
         constraint=args.space as usize >= MIN_ITEM_SIZE
     )]
     new_item: Box<Account<'info, Item>>,
+    #[account(mut)]
     new_item_mint: Box<Account<'info, Mint>>,
+
+    /// CHECK: TODO
     new_item_metadata: UncheckedAccount<'info>,
+
+    /// CHECK: TODO
     new_item_edition: UncheckedAccount<'info>,
     #[account(
         mut,
@@ -2302,10 +2515,11 @@ pub struct CompleteItemEscrowBuildPhase<'info> {
     )]
     item_escrow: Box<Account<'info, ItemEscrow>>,
     #[account(
+        mut,
         constraint=new_item_token.mint == new_item_mint.key() && new_item_token.owner == new_item_token_holder.key()
     )]
     new_item_token: Box<Account<'info, TokenAccount>>,
-    // may be required signer if builder must be holder in item class is true
+    /// CHECK: may be required signer if builder must be holder in item class is true
     new_item_token_holder: UncheckedAccount<'info>,
     #[account(mut)]
     payer: Signer<'info>,
@@ -2330,7 +2544,7 @@ pub struct UpdateItemClass<'info> {
     )]
     item_class: Account<'info, ItemClass>,
     item_mint: Account<'info, Mint>,
-    // Pass up system if you dont have a parent
+    /// CHECK: Pass up system if you dont have a parent
     parent: UncheckedAccount<'info>,
     // See the [COMMON REMAINING ACCOUNTS] ctrl f for this
 }
@@ -2374,6 +2588,8 @@ pub struct DrainItemClass<'info> {
         bump=item_class.bump
     )]
     item_class: Account<'info, ItemClass>,
+
+    /// CHECK: constraints applied
     #[account(
         mut,
         constraint=item_class.parent.unwrap() == parent_class.key()
@@ -2428,25 +2644,23 @@ pub struct BeginItemActivation<'info> {
         mut,
         seeds=[
             PREFIX.as_bytes(),
-            item_mint.key().as_ref(),
+            args.item_mint.as_ref(),
             &args.index.to_le_bytes()
         ],
         bump=item.bump
     )]
     item: Box<Account<'info, Item>>,
-    item_mint: Box<Account<'info, Mint>>,
     #[account(
-        mut,
-        constraint=item_mint.key() == item_account.mint
+        constraint=args.item_mint == item_account.mint
     )]
     item_account: Box<Account<'info, TokenAccount>>,
-    item_transfer_authority: Signer<'info>,
     // Size needs to be >= 20 and <= 66
     #[account(
         init,
         seeds=[
             PREFIX.as_bytes(),
-            item_mint.key().as_ref(),
+            args.item_mint.as_ref(),
+            item_account.key().as_ref(),
             &args.index.to_le_bytes(),
             &(args.usage_index as u64).to_le_bytes(),
             &args.amount.to_le_bytes(),
@@ -2454,7 +2668,7 @@ pub struct BeginItemActivation<'info> {
         ],
         bump,
         space=args.item_marker_space as usize,
-        constraint=args.item_marker_space >  8+1+1+1+8 && args.item_marker_space <= 8+1+1+1+8+2+2+2+32+9,
+        constraint=args.item_marker_space >  8+8+1+1+8+1 && args.item_marker_space <= 8+8+1+1+33+8+2+2+2+32+9,
         payer=payer
     )]
     item_activation_marker: Box<Account<'info, ItemActivationMarker>>,
@@ -2462,15 +2676,10 @@ pub struct BeginItemActivation<'info> {
     // however this signer should match one of the signers in COMMON REMAINING ACCOUNTS
     #[account(mut)]
     payer: Signer<'info>,
-    #[account(
-        constraint = player_program.key() == Pubkey::from_str(PLAYER_ID).unwrap()
-    )]
-    player_program: UncheckedAccount<'info>,
     system_program: Program<'info, System>,
-    token_program: Program<'info, Token>,
     clock: Sysvar<'info, Clock>,
     rent: Sysvar<'info, Rent>,
-    // System program if there is no validation to call
+    /// CHECK: System program if there is no validation to call
     // if there is, pass up the validation program
     validation_program: UncheckedAccount<'info>,
     // See the [COMMON REMAINING ACCOUNTS] ctrl f for this
@@ -2500,9 +2709,15 @@ pub struct ProveNewStateValid<'info> {
     item_class: Account<'info, ItemClass>,
     #[account(
         mut,
+        constraint=args.item_mint == item_account.mint
+    )]
+    item_account: Box<Account<'info, TokenAccount>>,
+    #[account(
+        mut,
         seeds=[
             PREFIX.as_bytes(),
             args.item_mint.as_ref(),
+            item_account.key().as_ref(),
             &args.index.to_le_bytes(),
             &(args.usage_index as u64).to_le_bytes(),
             &args.amount.to_le_bytes(),
@@ -2538,9 +2753,15 @@ pub struct ResetStateValidationForActivation<'info> {
     item_class: Account<'info, ItemClass>,
     #[account(
         mut,
+        constraint=args.item_mint == item_account.mint
+    )]
+    item_account: Box<Account<'info, TokenAccount>>,
+    #[account(
+        mut,
         seeds=[
             PREFIX.as_bytes(),
             args.item_mint.as_ref(),
+            item_account.key().as_ref(),
             &args.index.to_le_bytes(),
             &(args.usage_index as u64).to_le_bytes(),
             &args.amount.to_le_bytes(),
@@ -2574,10 +2795,15 @@ pub struct UpdateValidForUseIfWarmupPassed<'info> {
     )]
     item_class: Account<'info, ItemClass>,
     #[account(
+        constraint=args.item_mint == item_account.mint
+    )]
+    item_account: Box<Account<'info, TokenAccount>>,
+    #[account(
         mut,
         seeds=[
             PREFIX.as_bytes(),
             args.item_mint.as_ref(),
+            item_account.key().as_ref(),
             &args.index.to_le_bytes(),
             &(args.usage_index as u64).to_le_bytes(),
             &args.amount.to_le_bytes(),
@@ -2596,12 +2822,20 @@ pub struct EndItemActivation<'info> {
         mut,
         seeds=[
             PREFIX.as_bytes(),
-            args.item_mint.key().as_ref(),
+            item_mint.key().as_ref(),
             &args.index.to_le_bytes()
         ],
         bump=item.bump
     )]
     item: Account<'info, Item>,
+    #[account(mut)]
+    item_mint: Box<Account<'info, Mint>>,
+    #[account(
+        mut,
+        constraint=item_mint.key() == item_account.mint
+    )]
+    item_account: Box<Account<'info, TokenAccount>>,
+    item_transfer_authority: Signer<'info>,
     #[account(
         seeds=[
             PREFIX.as_bytes(),
@@ -2617,7 +2851,8 @@ pub struct EndItemActivation<'info> {
         mut,
         seeds=[
             PREFIX.as_bytes(),
-            args.item_mint.as_ref(),
+            item_mint.key().as_ref(),
+            item_account.key().as_ref(),
             &args.index.to_le_bytes(),
             &(args.usage_index as u64).to_le_bytes(),
             &args.amount.to_le_bytes(),
@@ -2626,48 +2861,71 @@ pub struct EndItemActivation<'info> {
         bump=item_activation_marker.bump
     )]
     item_activation_marker: Account<'info, ItemActivationMarker>,
+    token_program: Program<'info, Token>,
+
+    /// CHECK: TODO
     #[account(mut)]
     receiver: UncheckedAccount<'info>,
     // See the [COMMON REMAINING ACCOUNTS] ctrl f for this
 }
 
 #[derive(Accounts)]
-pub struct ItemClassJoinNamespace<'info> {
+pub struct ItemArtifactJoinNamespace<'info> {
+    /// CHECK: deserialized inside instruction
     #[account(mut)]
-    item_class: Account<'info, ItemClass>,
+    pub item_artifact: UncheckedAccount<'info>,
+
+    /// CHECK: deserialized inside instruction
     #[account()]
-    namespace: UncheckedAccount<'info>,
+    pub namespace: UncheckedAccount<'info>,
+
+    /// CHECK: address constraint
     #[account(address = anchor_lang::solana_program::sysvar::instructions::ID)]
     pub instructions: UncheckedAccount<'info>,
 }
 
 #[derive(Accounts)]
-pub struct ItemClassLeaveNamespace<'info> {
+pub struct ItemArtifactLeaveNamespace<'info> {
+    /// CHECK: deserialized inside instruction
     #[account(mut)]
-    item_class: Account<'info, ItemClass>,
+    pub item_artifact: UncheckedAccount<'info>,
+
+    /// CHECK: deserialized inside instruction
     #[account()]
-    namespace: UncheckedAccount<'info>,
+    pub namespace: UncheckedAccount<'info>,
+
+    /// CHECK: address constraint
     #[account(address = anchor_lang::solana_program::sysvar::instructions::ID)]
     pub instructions: UncheckedAccount<'info>,
 }
 
 #[derive(Accounts)]
 #[instruction(page: u64)]
-pub struct ItemClassCacheNamespace<'info> {
+pub struct ItemArtifactCacheNamespace<'info> {
+    /// CHECK: deserialized inside instruction
     #[account(mut)]
-    item_class: Account<'info, ItemClass>,
+    pub item_artifact: UncheckedAccount<'info>,
+
+    /// CHECK: deserialized inside instruction
     #[account()]
-    namespace: UncheckedAccount<'info>,
+    pub namespace: UncheckedAccount<'info>,
+
+    /// CHECK: address constraint
     #[account(address = anchor_lang::solana_program::sysvar::instructions::ID)]
     pub instructions: UncheckedAccount<'info>,
 }
 
 #[derive(Accounts)]
-pub struct ItemClassUnCacheNamespace<'info> {
+pub struct ItemArtifactUncacheNamespace<'info> {
+    /// CHECK: deserialized inside instruction
     #[account(mut)]
-    item_class: Account<'info, ItemClass>,
+    pub item_artifact: UncheckedAccount<'info>,
+
+    /// CHECK: deserialized inside instruction
     #[account()]
-    namespace: UncheckedAccount<'info>,
+    pub namespace: UncheckedAccount<'info>,
+
+    /// CHECK: address constraint
     #[account(address = anchor_lang::solana_program::sysvar::instructions::ID)]
     pub instructions: UncheckedAccount<'info>,
 }
@@ -2746,7 +3004,7 @@ pub enum ItemUsageType {
     Infinite,
 }
 
-#[derive(AnchorSerialize, AnchorDeserialize, Clone)]
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq, Copy)]
 pub enum BasicItemEffectType {
     Increment,
     Decrement,
@@ -2833,7 +3091,7 @@ pub enum ChildUpdatePropagationPermissivenessType {
     FreeBuildPermissiveness,
 }
 
-#[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq, Debug)]
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq, Debug, Copy)]
 pub enum InheritanceState {
     NotInherited,
     Inherited,
@@ -2847,7 +3105,7 @@ pub struct NamespaceAndIndex {
     pub inherited: InheritanceState,
 }
 
-#[derive(AnchorSerialize, AnchorDeserialize, Clone)]
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, Copy)]
 pub struct DNPItem {
     pub key: Pubkey,
     pub inherited: InheritanceState,
@@ -2855,6 +3113,7 @@ pub struct DNPItem {
 
 pub const MIN_ITEM_CLASS_SIZE: usize = 8 + // key
 1 + // mint
+1 + // index
 1 + // metadata
 1 + // edition
 4 + // number of namespaces
@@ -3001,6 +3260,7 @@ pub struct ItemClass {
     pub namespaces: Option<Vec<NamespaceAndIndex>>,
     pub parent: Option<Pubkey>,
     pub mint: Option<Pubkey>,
+    pub index: Option<u64>,
     pub metadata: Option<Pubkey>,
     /// If not present, only Destruction/Infinite consumption types are allowed,
     /// And no cooldowns because we can't easily track a cooldown
@@ -3030,11 +3290,12 @@ pub struct CraftItemCounter {
 pub struct ItemActivationMarker {
     pub bump: u8,
     pub valid_for_use: bool,
-    pub amount: Option<u64>,
+    pub amount: u64,
     // In the case we need to reset root, we want to use
     // timestamp from original activation
     pub unix_timestamp: u64,
     pub proof_counter: Option<ItemActivationMarkerProofCounter>,
+    pub target: Option<Pubkey>,
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone)]
@@ -3244,4 +3505,10 @@ pub enum ErrorCode {
     UnauthorizedCaller,
     #[msg("Must be called by staking program")]
     MustBeCalledByStakingProgram,
+    #[msg("Expected delegate to match provided")]
+    ExpectedDelegateToMatchProvided,
+    #[msg("Cannot affect the same stat twice")]
+    CannotEffectTheSameStatTwice,
+    #[msg("Cannot mint an SFT without mint auth")]
+    MintAuthorityRequiredForSFTs,
 }

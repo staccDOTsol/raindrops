@@ -6,16 +6,27 @@
   "workspaces": [
     "js/cli",
     "js/lib",
-    "rust"
+    "rust",
+    "tests"
   ],
   "scripts": {
-    "build": "turbo run build",
-    "test": "turbo run test",
+    "format": "turbo run format",
+    "format:check": "turbo run format:check",
     "lint": "turbo run lint",
-    "lint:check": "turbo run lint:check"
+    "lint:check": "turbo run lint:check",
+    "build": "turbo run build",
+    "build:ci": "turbo run build:ci",
+    "build:cli": "turbo run build --filter @raindrops-protocol/raindrops-cli",
+    "build:lib": "turbo run build --filter @raindrops-protocol/raindrops",
+    "build:program": "turbo run build --filter @raindrops-protocol/raindrops-programs",
+    "test": "turbo run test"
   },
   "devDependencies": {
     "@metaplex-foundation/amman": "^0.10.0",
     "turbo": "^1.4.3"
+  },
+  "dependencies": {
+    "@solana/spl-token": "npm:@solana/spl-token@0.3.7",
+    "class-transformer": "^0.5.1"
   }
 }

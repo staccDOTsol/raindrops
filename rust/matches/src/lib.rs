@@ -1,28 +1,16 @@
 pub mod utils;
 
 use crate::utils::{
-    assert_derivation, assert_initialized, assert_is_ata, assert_owned_by, close_token_account,
-    create_or_allocate_account_raw, get_mask_and_index_for_seq, is_part_of_namespace,
-    is_valid_validation, spl_token_burn, spl_token_mint_to, spl_token_transfer, verify,
-    TokenBurnParams, TokenTransferParams,
+    assert_is_ata, close_token_account, is_namespace_program_caller, is_valid_validation,
+    spl_token_burn, spl_token_transfer, verify, TokenBurnParams, TokenTransferParams,
 };
 use anchor_lang::{
     prelude::*,
-    solana_program::{
-        program::{invoke, invoke_signed},
-        program_option::COption,
-        program_pack::Pack,
-        system_instruction, system_program,
-    },
+    solana_program::{program::invoke, system_instruction},
     AnchorDeserialize, AnchorSerialize, Discriminator,
 };
 use anchor_spl::token::{Mint, TokenAccount};
 use arrayref::array_ref;
-use metaplex_token_metadata::instruction::{
-    create_master_edition, create_metadata_accounts,
-    mint_new_edition_from_master_edition_via_token, update_metadata_accounts,
-};
-use spl_token::instruction::{initialize_account2, mint_to};
 anchor_lang::declare_id!("mtchsiT6WoLQ62fwCoiHMCfXJzogtfru4ovY8tXKrjJ");
 pub const PREFIX: &str = "matches";
 
@@ -56,6 +44,7 @@ pub struct CreateMatchArgs {
     leave_allowed: bool,
     join_allowed_during_start: bool,
     minimum_allowed_entry_time: Option<u64>,
+    desired_namespace_array_size: u64,
 }
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone)]
@@ -95,7 +84,7 @@ pub struct TokenDeltaProofInfo {
 }
 
 #[program]
-pub mod matches {
+pub mod raindrops_matches {
 
     use super::*;
 
@@ -121,35 +110,34 @@ pub mod matches {
 
         let win_oracle = &mut ctx.accounts.oracle;
 
-        require!(!win_oracle.finalized, OracleAlreadyFinalized);
+        require!(!win_oracle.finalized, ErrorCode::OracleAlreadyFinalized);
 
         win_oracle.finalized = finalized;
-        win_oracle.token_transfer_root = token_transfer_root.clone();
+        win_oracle.token_transfer_root = token_transfer_root;
+        win_oracle.token_transfers = token_transfers;
 
-        win_oracle.token_transfers = token_transfers.clone();
-
-        return Ok(());
+        Ok(())
     }
 
     pub fn resize_oracle<'a, 'b, 'c, 'info>(
         ctx: Context<'a, 'b, 'c, 'info, ResizeOracle<'info>>,
         args: ResizeOracleArgs,
     ) -> Result<()> {
-          
         let win_oracle_account = &mut ctx.accounts.win_oracle.to_account_info();
-
         let system_program = &ctx.accounts.system_program;
         let payer_account = &ctx.accounts.payer.to_account_info();
         let new_size = args.resize as usize;
-        if new_size > win_oracle_account.data.borrow().len() {
-            
 
+        if new_size > win_oracle_account.data.borrow().len() {
             let rent = Rent::get()?;
             let new_minimum_balance = rent.minimum_balance(new_size);
-
             let lamports_diff = new_minimum_balance.saturating_sub(win_oracle_account.lamports());
             invoke(
-                &system_instruction::transfer(payer_account.key, win_oracle_account.key, lamports_diff),
+                &system_instruction::transfer(
+                    payer_account.key,
+                    win_oracle_account.key,
+                    lamports_diff,
+                ),
                 &[
                     payer_account.clone(),
                     win_oracle_account.clone(),
@@ -158,7 +146,7 @@ pub mod matches {
             )?;
             win_oracle_account.realloc(new_size, false)?;
         }
-       
+
         Ok(())
     }
 
@@ -175,6 +163,7 @@ pub mod matches {
             authority,
             leave_allowed,
             minimum_allowed_entry_time,
+            desired_namespace_array_size,
             ..
         } = args;
 
@@ -183,7 +172,7 @@ pub mod matches {
         match_instance.bump = *ctx.bumps.get("match_instance").unwrap();
         require!(
             match_state == MatchState::Draft || match_state == MatchState::Initialized,
-            InvalidStartingMatchState
+            ErrorCode::InvalidStartingMatchState
         );
         match_instance.state = match_state;
         if token_entry_validation.is_some() {
@@ -196,6 +185,23 @@ pub mod matches {
         match_instance.authority = authority;
         match_instance.minimum_allowed_entry_time = minimum_allowed_entry_time;
         match_instance.leave_allowed = leave_allowed;
+
+        msg!("namespaces");
+        if desired_namespace_array_size > 0 {
+            let mut namespace_arr = vec![];
+
+            for _n in 0..desired_namespace_array_size {
+                namespace_arr.push(NamespaceAndIndex {
+                    namespace: anchor_lang::solana_program::system_program::id(),
+                    index: None,
+                    inherited: InheritanceState::NotInherited,
+                });
+            }
+
+            match_instance.namespaces = Some(namespace_arr);
+        } else {
+            match_instance.namespaces = None
+        }
 
         Ok(())
     }
@@ -224,7 +230,7 @@ pub mod matches {
                     match_state == MatchState::Initialized
                         || match_state == MatchState::Draft
                         || match_state == MatchState::Deactivated,
-                    InvalidUpdateMatchState
+                    ErrorCode::InvalidUpdateMatchState
                 )
             }
             MatchState::Initialized => {
@@ -232,28 +238,31 @@ pub mod matches {
                     match_state == MatchState::Started
                         || match_state == MatchState::Initialized
                         || match_state == MatchState::Deactivated,
-                    InvalidUpdateMatchState
+                    ErrorCode::InvalidUpdateMatchState
                 )
             }
             MatchState::Started => {
                 require!(
                     match_state == MatchState::Deactivated || match_state == MatchState::Started,
-                    InvalidUpdateMatchState
+                    ErrorCode::InvalidUpdateMatchState
                 )
             }
             MatchState::Finalized => {
                 require!(
                     match_state == MatchState::Finalized,
-                    InvalidUpdateMatchState
+                    ErrorCode::InvalidUpdateMatchState
                 )
             }
             MatchState::PaidOut => {
-                require!(match_state == MatchState::PaidOut, InvalidUpdateMatchState)
+                require!(
+                    match_state == MatchState::PaidOut,
+                    ErrorCode::InvalidUpdateMatchState
+                )
             }
             MatchState::Deactivated => {
                 require!(
                     match_state == MatchState::Deactivated,
-                    InvalidUpdateMatchState
+                    ErrorCode::InvalidUpdateMatchState
                 )
             }
         }
@@ -288,14 +297,14 @@ pub mod matches {
             require!(
                 clock.unix_timestamp - match_instance.win_oracle_cooldown as i64
                     > match_instance.last_oracle_check as i64,
-                OracleCooldownNotPassed
+                ErrorCode::OracleCooldownNotPassed
             );
         }
 
         require!(
             match_instance.state == MatchState::Started
                 || match_instance.state == MatchState::Initialized,
-            InvalidOracleUpdate
+            ErrorCode::InvalidOracleUpdate
         );
 
         if win_oracle_instance.finalized {
@@ -317,7 +326,7 @@ pub mod matches {
 
         require!(
             match_instance.to_account_info().data_is_empty(),
-            MatchMustBeDrained
+            ErrorCode::MatchMustBeDrained
         );
 
         let oracle = &mut ctx.accounts.oracle;
@@ -344,12 +353,12 @@ pub mod matches {
         require!(
             match_instance.state == MatchState::Deactivated
                 || match_instance.state == MatchState::PaidOut,
-            CannotDrainYet
+            ErrorCode::CannotDrainYet
         );
 
         require!(
             match_instance.token_types_removed == match_instance.token_types_added,
-            CannotDrainYet
+            ErrorCode::CannotDrainYet
         );
 
         let info = match_instance.to_account_info();
@@ -388,14 +397,14 @@ pub mod matches {
                 || match_instance.state == MatchState::PaidOut
                 || match_instance.state == MatchState::Initialized
                 || match_instance.state == MatchState::Started,
-            CannotLeaveMatch
+            ErrorCode::CannotLeaveMatch
         );
 
         if match_instance.state == MatchState::Initialized
             || match_instance.state == MatchState::Started
         {
-            require!(match_instance.leave_allowed, CannotLeaveMatch);
-            require!(receiver.is_signer, ReceiverMustBeSigner)
+            require!(match_instance.leave_allowed, ErrorCode::CannotLeaveMatch);
+            require!(receiver.is_signer, ErrorCode::ReceiverMustBeSigner)
         }
 
         let match_seeds = &[
@@ -448,7 +457,7 @@ pub mod matches {
 
         require!(
             match_instance.state == MatchState::Finalized,
-            MatchMustBeInFinalized
+            ErrorCode::MatchMustBeInFinalized
         );
 
         msg!("1");
@@ -467,13 +476,16 @@ pub mod matches {
                 ]);
                 require!(
                     verify(&token_delta_proof, &root.root, chief_node.0),
-                    InvalidProof
+                    ErrorCode::InvalidProof
                 );
 
                 let total_node =
                     anchor_lang::solana_program::keccak::hashv(&[&[0x00], &total.to_le_bytes()]);
-                require!(verify(&total_proof, &root.root, total_node.0), InvalidProof);
-                if match_instance.current_token_transfer_index == (total - 1) as u64 {
+                require!(
+                    verify(&total_proof, &root.root, total_node.0),
+                    ErrorCode::InvalidProof
+                );
+                if match_instance.current_token_transfer_index == (total - 1) {
                     match_instance.state = MatchState::PaidOut;
                 }
                 token_delta
@@ -492,18 +504,24 @@ pub mod matches {
 
         require!(
             tfer.token_transfer_type == TokenTransferType::Normal,
-            UsePlayerEndpoint
+            ErrorCode::UsePlayerEndpoint
         );
 
         require!(
             token_account_escrow.amount <= tfer.amount,
-            CannotDeltaMoreThanAmountPresent
+            ErrorCode::CannotDeltaMoreThanAmountPresent
         );
         msg!("3");
 
-        require!(tfer.mint == token_mint.key(), DeltaMintDoesNotMatch);
+        require!(
+            tfer.mint == token_mint.key(),
+            ErrorCode::DeltaMintDoesNotMatch
+        );
 
-        require!(tfer.from == original_sender.key(), FromDoesNotMatch);
+        require!(
+            tfer.from == original_sender.key(),
+            ErrorCode::FromDoesNotMatch
+        );
 
         let time_to_close = token_account_escrow.amount == tfer.amount;
         let match_seeds = &[
@@ -557,7 +575,7 @@ pub mod matches {
             .checked_add(1)
             .ok_or(ErrorCode::NumericalOverflowError)?;
 
-        return Ok(());
+        Ok(())
     }
 
     pub fn join_match<'a, 'b, 'c, 'info>(
@@ -594,12 +612,12 @@ pub mod matches {
             require!(
                 match_instance.state == MatchState::Initialized
                     || match_instance.state == MatchState::Started,
-                CannotEnterMatch
+                ErrorCode::CannotEnterMatch
             );
         } else {
             require!(
                 match_instance.state == MatchState::Initialized,
-                CannotEnterMatch
+                ErrorCode::CannotEnterMatch
             );
         }
 
@@ -610,7 +628,10 @@ pub mod matches {
                         &[0x00],
                         &AnchorSerialize::try_to_vec(&validation)?,
                     ]);
-                    require!(verify(&proof, &root.root, chief_node.0), InvalidProof);
+                    require!(
+                        verify(&proof, &root.root, chief_node.0),
+                        ErrorCode::InvalidProof
+                    );
                     if !is_valid_validation(
                         &validation,
                         source_item_or_player_pda,
@@ -629,7 +650,7 @@ pub mod matches {
             let mut validation = false;
             for val in val_arr {
                 if is_valid_validation(
-                    &val,
+                    val,
                     source_item_or_player_pda,
                     token_mint,
                     validation_program,
@@ -659,12 +680,161 @@ pub mod matches {
 
         Ok(())
     }
+
+    pub fn match_join_namespace<'a, 'b, 'c, 'info>(
+        ctx: Context<'a, 'b, 'c, 'info, MatchJoinNamespace<'info>>,
+    ) -> Result<()> {
+        if !is_namespace_program_caller(&ctx.accounts.instructions.to_account_info()) {
+            return Err(error!(ErrorCode::UnauthorizedCaller));
+        }
+
+        let match_instance = &mut ctx.accounts.match_instance;
+
+        let namespaces = match match_instance.namespaces.clone() {
+            Some(namespaces) => namespaces,
+            None => return Err(error!(ErrorCode::FailedToJoinNamespace)),
+        };
+
+        let mut joined = false;
+        let mut new_namespaces = vec![];
+        for ns in namespaces {
+            if ns.namespace == anchor_lang::solana_program::system_program::id() && !joined {
+                joined = true;
+                new_namespaces.push(NamespaceAndIndex {
+                    namespace: ctx.accounts.namespace.key(),
+                    index: None,
+                    inherited: InheritanceState::NotInherited,
+                });
+            } else {
+                new_namespaces.push(ns);
+            }
+        }
+        if !joined {
+            return Err(error!(ErrorCode::FailedToJoinNamespace));
+        }
+        match_instance.namespaces = Some(new_namespaces);
+
+        Ok(())
+    }
+
+    pub fn match_leave_namespace<'a, 'b, 'c, 'info>(
+        ctx: Context<'a, 'b, 'c, 'info, MatchLeaveNamespace<'info>>,
+    ) -> Result<()> {
+        if !is_namespace_program_caller(&ctx.accounts.instructions.to_account_info()) {
+            return Err(error!(ErrorCode::UnauthorizedCaller));
+        }
+
+        let match_instance = &mut ctx.accounts.match_instance;
+
+        let namespaces = match match_instance.namespaces.clone() {
+            Some(namespaces) => namespaces,
+            None => return Err(error!(ErrorCode::FailedToLeaveNamespace)),
+        };
+
+        let mut left = false;
+        let mut new_namespaces = vec![];
+        for ns in namespaces {
+            if ns.namespace == ctx.accounts.namespace.key() && !left {
+                // if the artifact is still cached, error
+                if ns.index.is_some() {
+                    return Err(error!(ErrorCode::FailedToLeaveNamespace));
+                };
+                left = true;
+                new_namespaces.push(NamespaceAndIndex {
+                    namespace: anchor_lang::solana_program::system_program::id(),
+                    index: None,
+                    inherited: InheritanceState::NotInherited,
+                });
+            } else {
+                new_namespaces.push(ns);
+            }
+        }
+        if !left {
+            return Err(error!(ErrorCode::FailedToLeaveNamespace));
+        }
+        match_instance.namespaces = Some(new_namespaces);
+
+        Ok(())
+    }
+
+    pub fn match_cache_namespace<'a, 'b, 'c, 'info>(
+        ctx: Context<'a, 'b, 'c, 'info, MatchCacheNamespace<'info>>,
+        page: u64,
+    ) -> Result<()> {
+        if !is_namespace_program_caller(&ctx.accounts.instructions.to_account_info()) {
+            return Err(error!(ErrorCode::UnauthorizedCaller));
+        }
+
+        let match_instance = &mut ctx.accounts.match_instance;
+
+        let namespaces = match match_instance.namespaces.clone() {
+            Some(namespaces) => namespaces,
+            None => return Err(error!(ErrorCode::FailedToCache)),
+        };
+
+        let mut cached = false;
+        let mut new_namespaces = vec![];
+        for ns in namespaces {
+            if ns.namespace == ctx.accounts.namespace.key() && !cached {
+                cached = true;
+                new_namespaces.push(NamespaceAndIndex {
+                    namespace: ns.namespace,
+                    index: Some(page),
+                    inherited: InheritanceState::NotInherited,
+                });
+            } else {
+                new_namespaces.push(ns);
+            }
+        }
+        if !cached {
+            return Err(error!(ErrorCode::FailedToCache));
+        }
+        match_instance.namespaces = Some(new_namespaces);
+
+        Ok(())
+    }
+
+    pub fn match_uncache_namespace<'a, 'b, 'c, 'info>(
+        ctx: Context<'a, 'b, 'c, 'info, MatchUncacheNamespace<'info>>,
+    ) -> Result<()> {
+        if !is_namespace_program_caller(&ctx.accounts.instructions.to_account_info()) {
+            return Err(error!(ErrorCode::UnauthorizedCaller));
+        }
+
+        let match_instance = &mut ctx.accounts.match_instance;
+
+        let namespaces = match match_instance.namespaces.clone() {
+            Some(namespaces) => namespaces,
+            None => return Err(error!(ErrorCode::FailedToUncache)),
+        };
+
+        let mut uncached = false;
+        let mut new_namespaces = vec![];
+        for ns in namespaces {
+            if ns.namespace == ctx.accounts.namespace.key() && !uncached {
+                uncached = true;
+                new_namespaces.push(NamespaceAndIndex {
+                    namespace: ctx.accounts.namespace.key(),
+                    index: None,
+                    inherited: InheritanceState::NotInherited,
+                });
+            } else {
+                new_namespaces.push(ns);
+            }
+        }
+        if !uncached {
+            return Err(error!(ErrorCode::FailedToUncache));
+        }
+        match_instance.namespaces = Some(new_namespaces);
+
+        Ok(())
+    }
 }
 
 #[derive(Accounts)]
 #[instruction(args: CreateMatchArgs)]
 pub struct CreateMatch<'info> {
-    #[account(init, seeds=[PREFIX.as_bytes(), args.win_oracle.as_ref()], bump, payer=payer, space=args.space as usize, constraint=args.space >= MIN_MATCH_SIZE as u64)]
+    #[account(init, seeds=[PREFIX.as_bytes(), args.win_oracle.as_ref()], bump, payer=payer, space=args.space as usize, constraint=args.space >= Match::SPACE as u64)]
     match_instance: Account<'info, Match>,
     #[account(mut)]
     payer: Signer<'info>,
@@ -677,6 +847,8 @@ pub struct CreateMatch<'info> {
 pub struct UpdateMatch<'info> {
     #[account(mut, constraint=match_instance.authority == authority.key(), seeds=[PREFIX.as_bytes(), match_instance.win_oracle.as_ref()], bump=match_instance.bump)]
     match_instance: Account<'info, Match>,
+
+    /// CHECK: constraints
     #[account(constraint=win_oracle.key() == match_instance.win_oracle)]
     win_oracle: UncheckedAccount<'info>,
     authority: Signer<'info>,
@@ -686,6 +858,8 @@ pub struct UpdateMatch<'info> {
 pub struct UpdateMatchFromOracle<'info> {
     #[account(mut, seeds=[PREFIX.as_bytes(), match_instance.win_oracle.as_ref()], bump=match_instance.bump)]
     match_instance: Account<'info, Match>,
+
+    /// CHECK: constraints
     #[account(constraint=win_oracle.key() == match_instance.win_oracle)]
     win_oracle: UncheckedAccount<'info>,
     clock: Sysvar<'info, Clock>,
@@ -696,17 +870,22 @@ pub struct DrainMatch<'info> {
     #[account(mut, constraint=match_instance.authority == authority.key(), seeds=[PREFIX.as_bytes(), match_instance.win_oracle.as_ref()], bump=match_instance.bump)]
     match_instance: Account<'info, Match>,
     authority: Signer<'info>,
+
+    /// CHECK: TODO
     receiver: UncheckedAccount<'info>,
 }
 
 #[derive(Accounts)]
 #[instruction(args: DrainOracleArgs)]
 pub struct DrainOracle<'info> {
+    /// CHECK: seeds
     #[account(seeds=[PREFIX.as_bytes(), oracle.key().as_ref()], bump)]
     match_instance: UncheckedAccount<'info>,
     #[account(mut, seeds=[PREFIX.as_bytes(), authority.key().as_ref(), args.seed.as_ref()], bump)]
     oracle: Account<'info, WinOracle>,
     authority: Signer<'info>,
+
+    /// CHECK: TODO
     #[account(mut)]
     receiver: UncheckedAccount<'info>,
 }
@@ -723,11 +902,13 @@ pub struct JoinMatch<'info> {
     token_mint: Box<Account<'info, Mint>>,
     #[account(mut, constraint=source_token_account.mint == token_mint.key())]
     source_token_account: Box<Account<'info, TokenAccount>>,
-    // set to system if none
+    /// CHECK: set to system if none
     source_item_or_player_pda: UncheckedAccount<'info>,
     #[account(mut)]
     payer: Signer<'info>,
     system_program: Program<'info, System>,
+
+    /// CHECK: in ix
     validation_program: UncheckedAccount<'info>,
     token_program: Program<'info, Token>,
     rent: Sysvar<'info, Rent>,
@@ -746,6 +927,8 @@ pub struct DisburseTokensByOracle<'info> {
     destination_token_account: Account<'info, TokenAccount>,
     #[account(constraint=win_oracle.key() == match_instance.win_oracle)]
     win_oracle: Box<Account<'info, WinOracle>>,
+
+    /// CHECK: TODO
     #[account(mut)]
     original_sender: UncheckedAccount<'info>,
     system_program: Program<'info, System>,
@@ -768,8 +951,12 @@ pub struct DisbursePlayerTokensByOracle<'info> {
     player_item_token_account: Account<'info, TokenAccount>,
     #[account(mut, constraint=destination_token_account.mint == token_mint.key())]
     destination_token_account: Account<'info, TokenAccount>,
+
+    /// CHECK: constraints
     #[account(constraint=win_oracle.key() == match_instance.win_oracle)]
     win_oracle: UncheckedAccount<'info>,
+
+    /// CHECK: TODO
     #[account(mut)]
     original_sender: UncheckedAccount<'info>,
     system_program: Program<'info, System>,
@@ -781,7 +968,10 @@ pub struct DisbursePlayerTokensByOracle<'info> {
 pub struct LeaveMatch<'info> {
     #[account(mut, seeds=[PREFIX.as_bytes(), match_instance.win_oracle.as_ref()], bump=match_instance.bump)]
     match_instance: Account<'info, Match>,
+
+    /// CHECK: TODO
     receiver: UncheckedAccount<'info>,
+
     #[account(mut, seeds=[PREFIX.as_bytes(), match_instance.win_oracle.as_ref(), token_mint.key().as_ref(), receiver.key().as_ref()], bump)]
     token_account_escrow: Account<'info, TokenAccount>,
     #[account(mut)]
@@ -794,7 +984,8 @@ pub struct LeaveMatch<'info> {
 #[derive(Accounts)]
 #[instruction(args: ResizeOracleArgs)]
 pub struct ResizeOracle<'info> {
-    #[account(address == match_instance.win_oracle)]
+    /// CHECK: verified by address constraint
+    #[account(mut, address = match_instance.win_oracle)]
     win_oracle: UncheckedAccount<'info>,
     #[account(mut, seeds=[PREFIX.as_bytes(), match_instance.win_oracle.as_ref()], bump=match_instance.bump)]
     match_instance: Account<'info, Match>,
@@ -816,7 +1007,63 @@ pub struct CreateOrUpdateOracle<'info> {
     rent: Sysvar<'info, Rent>,
 }
 
-#[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq)]
+#[derive(Accounts)]
+pub struct MatchJoinNamespace<'info> {
+    #[account(mut)]
+    match_instance: Account<'info, Match>,
+    #[account()]
+    /// CHECK: Use typed Program when we have a commons crate
+    namespace: UncheckedAccount<'info>,
+
+    /// CHECK: checked by address constraint
+    #[account(address = anchor_lang::solana_program::sysvar::instructions::ID)]
+    instructions: UncheckedAccount<'info>,
+}
+
+#[derive(Accounts)]
+pub struct MatchLeaveNamespace<'info> {
+    #[account(mut)]
+    match_instance: Account<'info, Match>,
+    #[account()]
+
+    /// CHECK: Use typed Program when we have a commons crate
+    namespace: UncheckedAccount<'info>,
+
+    /// CHECK: checked by address constraint
+    #[account(address = anchor_lang::solana_program::sysvar::instructions::ID)]
+    instructions: UncheckedAccount<'info>,
+}
+
+#[derive(Accounts)]
+#[instruction(page: u64)]
+pub struct MatchCacheNamespace<'info> {
+    #[account(mut)]
+    match_instance: Account<'info, Match>,
+
+    /// CHECK: Use typed Program when we have a commons crate
+    #[account()]
+    namespace: UncheckedAccount<'info>,
+
+    /// CHECK: checked by address constraint
+    #[account(address = anchor_lang::solana_program::sysvar::instructions::ID)]
+    instructions: UncheckedAccount<'info>,
+}
+
+#[derive(Accounts)]
+pub struct MatchUncacheNamespace<'info> {
+    #[account(mut)]
+    match_instance: Account<'info, Match>,
+
+    /// CHECK: Use typed Program when we have a commons crate
+    #[account()]
+    namespace: UncheckedAccount<'info>,
+
+    /// CHECK: checked by address constraint
+    #[account(address = anchor_lang::solana_program::sysvar::instructions::ID)]
+    instructions: UncheckedAccount<'info>,
+}
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq, Eq)]
 pub enum MatchState {
     Draft,
     Initialized,
@@ -826,7 +1073,7 @@ pub enum MatchState {
     Deactivated,
 }
 
-#[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq, Debug)]
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq, Eq, Debug)]
 pub enum PermissivenessType {
     TokenHolder,
     ParentTokenHolder,
@@ -839,7 +1086,11 @@ pub struct Root {
     root: [u8; 32],
 }
 
-#[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq, Debug)]
+impl Root {
+    pub const SPACE: usize = 32;
+}
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq, Eq, Debug)]
 pub enum InheritanceState {
     NotInherited,
     Inherited,
@@ -852,6 +1103,10 @@ pub struct Callback {
     pub code: u64,
 }
 
+impl Callback {
+    pub const SPACE: usize = 32 + 8;
+}
+
 #[derive(AnchorSerialize, AnchorDeserialize, Clone)]
 pub struct ValidationArgs {
     // For enum detection on the other end.
@@ -862,49 +1117,57 @@ pub struct ValidationArgs {
 
 #[derive(AnchorSerialize, AnchorDeserialize, Clone)]
 pub struct NamespaceAndIndex {
-    namespace: Pubkey,
-    indexed: bool,
-    inherited: InheritanceState,
+    pub namespace: Pubkey,
+    pub index: Option<u64>,
+    pub inherited: InheritanceState,
 }
 
-pub const MIN_MATCH_SIZE: usize = 8 + // discriminator
-32 + // win oracle
-8 + // oracle cooldown
-8 + // last oracle check
-32 + // authority,
-1 + // match state
-1 + // leave allowed
-1 + // min valid entry
-1 + // bump
-8 + // current token tfer index
-8 + // token types added
-8 + // token types removed
-1 + // token_entry_validation
-1; // token entry validation root
+impl NamespaceAndIndex {
+    pub const SPACE: usize = 32 + 9 + 2;
+}
 
 use anchor_spl::token::Token;
 
 #[account]
 pub struct Match {
-    namespaces: Option<Vec<NamespaceAndIndex>>,
+    pub namespaces: Option<Vec<NamespaceAndIndex>>,
     // Win oracle must always present some rewards struct
     // for redistributing items
-    win_oracle: Pubkey,
-    win_oracle_cooldown: u64,
-    last_oracle_check: u64,
-    authority: Pubkey,
-    state: MatchState,
-    leave_allowed: bool,
-    minimum_allowed_entry_time: Option<u64>,
-    bump: u8,
+    pub win_oracle: Pubkey,
+    pub win_oracle_cooldown: u64,
+    pub last_oracle_check: u64,
+    pub authority: Pubkey,
+    pub state: MatchState,
+    pub leave_allowed: bool,
+    pub minimum_allowed_entry_time: Option<u64>,
+    pub bump: u8,
     /// Increased by 1 every time the next token transfer
     /// in the win oracle is completed.
-    current_token_transfer_index: u64,
-    token_types_added: u64,
-    token_types_removed: u64,
-    token_entry_validation: Option<Vec<TokenValidation>>,
-    token_entry_validation_root: Option<Root>,
-    join_allowed_during_start: bool,
+    pub current_token_transfer_index: u64,
+    pub token_types_added: u64,
+    pub token_types_removed: u64,
+    pub token_entry_validation: Option<Vec<TokenValidation>>,
+    pub token_entry_validation_root: Option<Root>,
+    pub join_allowed_during_start: bool,
+}
+
+impl Match {
+    pub const SPACE: usize = 8 // anchor discriminator
+        + (1 + 4 + (NamespaceAndIndex::SPACE * 10)) // max 10 namespaces
+        + 32 // win_oracle
+        + 8 // win_oracle_cooldown
+        + 8 // last_oracle_check
+        + 32 // authority
+        + (1 + 8) // MatchState
+        + 1 // leave_allowed
+        + (1 + 8) // minimum_allowed_entry_time
+        + 1 // bump
+        + 8 // current_token_transfer_index
+        + 8 // token_types_added
+        + 8 // token_types_removed
+        + (1 + 4 + (TokenValidation::SPACE * 10)) // max 10 token_entry_validation
+        + (1 + Root::SPACE) // token_entry_validation_root
+        + 1; // join_allowed_during_start
 }
 
 #[account]
@@ -937,7 +1200,7 @@ pub struct WinOracle {
     token_transfers: Option<Vec<TokenDelta>>,
 }
 
-#[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq)]
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq, Eq)]
 pub enum TokenType {
     /// No missions explicitly.
     Player,
@@ -945,7 +1208,7 @@ pub enum TokenType {
     Any,
 }
 
-#[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq)]
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq, Eq)]
 pub enum TokenTransferType {
     /// No missions explicitly.
     PlayerToPlayer,
@@ -962,11 +1225,19 @@ pub enum Filter {
     Mint { mint: Pubkey },
 }
 
+impl Filter {
+    pub const SPACE: usize = 1 + 32;
+}
+
 #[derive(AnchorSerialize, AnchorDeserialize, Clone)]
 pub struct TokenValidation {
     filter: Filter,
     is_blacklist: bool,
     validation: Option<Callback>,
+}
+
+impl TokenValidation {
+    pub const SPACE: usize = Filter::SPACE + 1 + Callback::SPACE;
 }
 
 #[error_code]
@@ -1047,4 +1318,18 @@ pub enum ErrorCode {
     NoParentPresent,
     #[msg("Reinitialization hack detected")]
     ReinitializationDetected,
+    #[msg("Failed to leave Namespace")]
+    FailedToLeaveNamespace,
+    #[msg("Failed to join Namespace")]
+    FailedToJoinNamespace,
+    #[msg("Unauthorized Caller")]
+    UnauthorizedCaller,
+    #[msg("Failed to cache")]
+    FailedToCache,
+    #[msg("Failed to uncache")]
+    FailedToUncache,
+    #[msg("Already cached")]
+    AlreadyCached,
+    #[msg("Not cached")]
+    NotCached,
 }

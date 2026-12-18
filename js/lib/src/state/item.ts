@@ -11,6 +11,7 @@ import {
   PermissivenessType,
   Root,
 } from "./common";
+import { Payment, PaymentState } from "../instructions/item";
 
 extendBorsh();
 
@@ -192,6 +193,7 @@ export class ItemClass {
   namespaces: NamespaceAndIndex[] | null;
   parent: web3.PublicKey | null;
   mint: web3.PublicKey | null;
+  index: BN | null;
   metadata: web3.PublicKey | null;
   edition: web3.PublicKey | null;
   bump: number;
@@ -203,6 +205,7 @@ export class ItemClass {
     namespaces: NamespaceAndIndex[] | null;
     parent: web3.PublicKey | null;
     mint: web3.PublicKey | null;
+    index: BN | null;
     metadata: web3.PublicKey | null;
     edition: web3.PublicKey | null;
     bump: number;
@@ -213,6 +216,7 @@ export class ItemClass {
     this.namespaces = args.namespaces;
     this.parent = args.parent;
     this.mint = args.mint;
+    this.index = args.index;
     this.metadata = args.metadata;
     this.edition = args.edition;
     this.bump = args.bump;
@@ -324,6 +328,7 @@ export const ITEM_SCHEMA = new Map<any, any>([
         ["namespaces", { kind: "option", type: [NamespaceAndIndex] }],
         ["parent", { kind: "option", type: "pubkey" }],
         ["mint", { kind: "option", type: "pubkey" }],
+        ["index", { kind: "option", type: "u64" }],
         ["metadata", { kind: "option", type: "pubkey" }],
         ["edition", { kind: "option", type: "pubkey" }],
         ["bump", "u8"],
@@ -534,3 +539,79 @@ export const ITEM_SCHEMA = new Map<any, any>([
     },
   ],
 ]);
+
+export interface ItemClassV1 {
+  authority: web3.PublicKey;
+  items: web3.PublicKey;
+  recipeIndex: BN;
+  recipes: Recipe[];
+}
+
+export interface Recipe {
+  recipeIndex: BN;
+  itemClass: web3.PublicKey;
+  buildEnabled: boolean;
+  payment: Payment | null;
+  ingredients: Ingredient[];
+}
+
+export interface Ingredient {
+  itemClass: web3.PublicKey;
+  requiredAmount: BN;
+  buildEffect: any;
+}
+
+export interface ItemV1 {
+  initialized: boolean;
+  itemMint: web3.PublicKey;
+  itemState: ItemState;
+}
+
+export interface ItemState {
+  durability: BN;
+  cooldown: BN | null;
+}
+
+export interface Build {
+  recipeIndex: BN;
+  builder: web3.PublicKey;
+  itemClass: web3.PublicKey;
+  itemMint: web3.PublicKey | null;
+  payment: PaymentState | null;
+  ingredients: BuildIngredientData[];
+  status: BuildStatus;
+}
+
+export interface BuildIngredientData {
+  itemClass: web3.PublicKey;
+  currentAmount: BN;
+  requiredAmount: BN;
+  buildEffect: any;
+  mints: IngredientMint[];
+}
+
+export interface IngredientMint {
+  mint: web3.PublicKey;
+  buildEffectApplied: boolean;
+}
+
+export enum BuildStatus {
+  InProgress,
+  Complete,
+  ItemReceived,
+}
+
+export function convertToBuildStatus(buildStatusRaw: any): BuildStatus {
+  const buildStatusStr = JSON.stringify(buildStatusRaw);
+
+  switch (true) {
+    case buildStatusStr.includes("inProgress"):
+      return BuildStatus.InProgress;
+    case buildStatusStr.includes("complete"):
+      return BuildStatus.Complete;
+    case buildStatusStr.includes("itemReceived"):
+      return BuildStatus.ItemReceived;
+    default:
+      throw new Error(`Invalid Build Status: ${buildStatusRaw}`);
+  }
+}

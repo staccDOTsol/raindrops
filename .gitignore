@@ -9,7 +9,6 @@
 .DS_Store
 .env
 .idea
-.gitpod.yml
 ./package-lock.json
 .vscode
 bin
@@ -42,3 +41,6 @@ yarn-error.log*
 !.yarn/sdks
 !.yarn/versions
 .turbo
+test-signer.json
+render-config.json
+raindrops-deployer.json

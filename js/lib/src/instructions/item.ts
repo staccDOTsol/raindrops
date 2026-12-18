@@ -5,7 +5,8 @@ import {
   SystemProgram,
   TransactionInstruction,
 } from "@solana/web3.js";
-import { Token } from "@solana/spl-token";
+import { ASSOCIATED_TOKEN_PROGRAM_ID, Token } from "@solana/spl-token";
+import * as splToken from "spl-token-latest";
 import {
   Program,
   Instruction as SolKitInstruction,
@@ -21,12 +22,17 @@ import {
   getItemPDA,
   getMetadata,
 } from "../utils/pda";
-import { PLAYER_ID, TOKEN_PROGRAM_ID } from "../constants/programIds";
-import { AnchorPermissivenessType } from "../../src/state/common";
 import {
-  ContractCommon,
-} from "../contract/common";
+  MPL_AUTH_RULES_PROGRAM_ID,
+  TOKEN_METADATA_PROGRAM_ID,
+  TOKEN_PROGRAM_ID,
+} from "../constants/programIds";
+import { AnchorPermissivenessType } from "../../src/state/common";
+import { ContractCommon } from "../contract/common";
 import { ItemClassWrapper } from "../contract/item";
+import * as cmp from "@solana/spl-account-compression";
+import * as mpl from "@metaplex-foundation/mpl-token-metadata";
+import { Constants, Utils } from "../main";
 
 const {
   generateRemainingAccountsForCreateClass,
@@ -39,6 +45,12 @@ const ITEM_CLASS_DATA_ARGS_CONVERT_TO_BNS = [
   "itemClassData.config.components.[].timeToBuild",
   "itemClassData.config.usages.[].validation.code",
   "itemClassData.config.usages.[].callback.code",
+  "itemClassData.config.usages.[].basicItemEffects.[].amount",
+  "itemClassData.config.usages.[].basicItemEffects.[].stakingAmountNumerator",
+  "itemClassData.config.usages.[].basicItemEffects.[].stakingAmountDivisor",
+  "itemClassData.config.usages.[].basicItemEffects.[].stakingDurationDivisor",
+  "itemClassData.config.usages.[].basicItemEffects.[].stakingDurationDivisor",
+  "itemClassData.config.usages.[].basicItemEffects.[].activeDuration",
   "itemClassData.config.usages.[].itemClassType.consumable.maxUses",
   "itemClassData.config.usages.[].itemClassType.consumable.maxPlayersPerUse",
   "itemClassData.config.usages.[].itemClassType.consumable.warmupDuration",
@@ -70,7 +82,10 @@ export class Instruction extends SolKitInstruction {
       "desiredNamespaceArraySize",
       ...ITEM_CLASS_DATA_ARGS_CONVERT_TO_BNS,
     ]);
-    InstructionUtils.convertStringsToPublicKeys(args, ITEM_CLASS_DATA_ARGS_CONVERT_TO_PUBKEYS);
+    InstructionUtils.convertStringsToPublicKeys(
+      args,
+      ITEM_CLASS_DATA_ARGS_CONVERT_TO_PUBKEYS
+    );
 
     const remainingAccounts = await generateRemainingAccountsForCreateClass({
       permissivenessToUse: args.updatePermissivenessToUse,
@@ -80,18 +95,34 @@ export class Instruction extends SolKitInstruction {
       parentOfParentClassMint: accounts.parentOfParentClassMint,
       parentOfParentClassIndex: args.parentOfParentClassIndex,
       parentOfParentClass:
-        args.parentOfParentClassIndex && accounts.parentOfParentClassMint
+        accounts.parentOfParentClass ||
+        (args.parentOfParentClassIndex && accounts.parentOfParentClassMint
           ? (
               await getItemPDA(
                 accounts.parentOfParentClassMint,
                 args.parentOfParentClassIndex
               )
             )[0]
-          : null,
+          : null),
       metadataUpdateAuthority: accounts.metadataUpdateAuthority,
       parentUpdateAuthority: accounts.parentUpdateAuthority,
       program: this.program,
     });
+    const edition = await getEdition(accounts.itemMint);
+    const editionSize =
+      await this.program.client.provider.connection.getAccountInfo(edition);
+    if (!editionSize) {
+      remainingAccounts.push({
+        pubkey: accounts.mintAuthority || accounts.metadataUpdateAuthority,
+        isWritable: false,
+        isSigner: true,
+      });
+      remainingAccounts.push({
+        pubkey: TOKEN_PROGRAM_ID,
+        isWritable: false,
+        isSigner: false,
+      });
+    }
 
     return [
       await this.program.client.methods
@@ -100,7 +131,7 @@ export class Instruction extends SolKitInstruction {
           itemClass: itemClassKey,
           itemMint: accounts.itemMint,
           metadata: await getMetadata(accounts.itemMint),
-          edition: await getEdition(accounts.itemMint),
+          edition,
           parent: accounts.parent || itemClassKey,
           payer: (this.program.client.provider as AnchorProvider).wallet
             .publicKey,
@@ -127,11 +158,18 @@ export class Instruction extends SolKitInstruction {
             parentIndex: args.parentClassIndex,
             parent: accounts.parent,
             metadataUpdateAuthority: accounts.metadataUpdateAuthority,
+            parentHolderOrTokenHolder: accounts.parentHolderOrTokenHolder,
             program: this.program.client,
           });
 
-    InstructionUtils.convertNumbersToBNs(args, ITEM_CLASS_DATA_ARGS_CONVERT_TO_BNS);
-    InstructionUtils.convertStringsToPublicKeys(args, ITEM_CLASS_DATA_ARGS_CONVERT_TO_PUBKEYS);
+    InstructionUtils.convertNumbersToBNs(
+      args,
+      ITEM_CLASS_DATA_ARGS_CONVERT_TO_BNS
+    );
+    InstructionUtils.convertStringsToPublicKeys(
+      args,
+      ITEM_CLASS_DATA_ARGS_CONVERT_TO_PUBKEYS
+    );
 
     const [itemClassKey, itemClassBump] = await getItemPDA(
       accounts.itemMint,
@@ -169,6 +207,7 @@ export class Instruction extends SolKitInstruction {
               )[0]
             : null,
         metadataUpdateAuthority: accounts.metadataUpdateAuthority,
+        parentHolderOrTokenHolder: accounts.parentHolderOrTokenHolder,
         program: this.program.client,
       });
 
@@ -193,6 +232,22 @@ export class Instruction extends SolKitInstruction {
       amountToMake: args.amountToMake,
       componentScope: args.componentScope,
     });
+
+    const edition = await getEdition(accounts.newItemMint);
+    const editionSize =
+      await this.program.client.provider.connection.getAccountInfo(edition);
+    if (!editionSize) {
+      remainingAccounts.push({
+        pubkey: accounts.mintAuthority || accounts.metadataUpdateAuthority,
+        isWritable: false,
+        isSigner: true,
+      });
+      remainingAccounts.push({
+        pubkey: TOKEN_PROGRAM_ID,
+        isWritable: false,
+        isSigner: false,
+      });
+    }
 
     return [
       await this.program.client.methods
@@ -244,6 +299,7 @@ export class Instruction extends SolKitInstruction {
               )[0]
             : null,
         metadataUpdateAuthority: accounts.metadataUpdateAuthority,
+        parentHolderOrTokenHolder: accounts.parentHolderOrTokenHolder,
         program: this.program.client,
       });
 
@@ -357,13 +413,14 @@ export class Instruction extends SolKitInstruction {
 
   async updateValidForUseIfWarmupPassed(
     args: UpdateValidForUseIfWarmupPassedArgs,
-    accounts: UpdateValidForUseIfWarmupPassedAccounts = {},
+    accounts: UpdateValidForUseIfWarmupPassedAccounts,
     additionalArgs: UpdateValidForUseIfWarmupPassedAdditionalArgs = {}
   ) {
     const itemActivationMarker = (
       await getItemActivationMarker({
         itemMint: args.itemMint,
         index: args.index,
+        itemAccount: accounts.itemAccount,
         usageIndex: new BN(args.usageIndex),
         amount: args.amount,
       })
@@ -374,6 +431,15 @@ export class Instruction extends SolKitInstruction {
         .updateValidForUseIfWarmupPassed(args)
         .accounts({
           item: (await getItemPDA(args.itemMint, args.index))[0],
+          itemAccount:
+            accounts.itemAccount ||
+            (
+              await getAtaForMint(
+                args.itemMint,
+                (this.program.client.provider as AnchorProvider).wallet
+                  .publicKey
+              )
+            )[0],
           itemClass: (await getItemPDA(args.itemClassMint, args.classIndex))[0],
           itemActivationMarker,
           clock: web3.SYSVAR_CLOCK_PUBKEY,
@@ -400,6 +466,7 @@ export class Instruction extends SolKitInstruction {
               )[0]
             : null,
         metadataUpdateAuthority: accounts.metadataUpdateAuthority,
+        parentHolderOrTokenHolder: accounts.parentHolderOrTokenHolder,
         program: this.program.client,
       });
 
@@ -468,7 +535,7 @@ export class Instruction extends SolKitInstruction {
     const craftItemObj = await this.program.client.account.item.fetch(
       craftItem
     );
-    let instructions = [];
+    const instructions = [];
 
     instructions.push(
       Token.createApproveInstruction(
@@ -548,6 +615,7 @@ export class Instruction extends SolKitInstruction {
               )[0]
             : null,
         metadataUpdateAuthority: accounts.metadataUpdateAuthority,
+        parentHolderOrTokenHolder: accounts.parentHolderOrTokenHolder,
         program: this.program.client,
       });
 
@@ -657,11 +725,12 @@ export class Instruction extends SolKitInstruction {
     const remainingAccounts =
       await generateRemainingAccountsGivenPermissivenessToUse({
         permissivenessToUse: args.usagePermissivenessToUse,
-        tokenMint: accounts.itemMint,
+        tokenMint: args.itemMint,
         parentMint: args.itemClassMint,
         parentIndex: args.classIndex,
         parent: (await getItemPDA(args.itemClassMint, args.classIndex))[0],
         metadataUpdateAuthority: accounts.metadataUpdateAuthority,
+        parentHolderOrTokenHolder: accounts.parentHolderOrTokenHolder,
         program: this.program.client,
       });
 
@@ -669,31 +738,88 @@ export class Instruction extends SolKitInstruction {
       await getItemPDA(args.itemClassMint, args.classIndex)
     )[0];
 
-    const [itemActivationMarker, itemActivationBump] =
+    const [itemActivationMarker, _] = await getItemActivationMarker({
+      itemMint: args.itemMint,
+      itemAccount: accounts.itemAccount,
+      index: args.index,
+      usageIndex: new BN(args.usageIndex),
+      amount: args.amount,
+    });
+
+    const itemKey = (await getItemPDA(args.itemMint, args.index))[0];
+
+    const usages = args.itemClass.object.itemClassData.config?.usages;
+    const maybeSelectedUsage = usages ? usages[args.usageIndex] : null;
+    const validationKey = maybeSelectedUsage?.validation?.key;
+
+    const validationProgram: PublicKey = validationKey
+      ? new web3.PublicKey(validationKey)
+      : SystemProgram.programId;
+
+    return [
+      await this.program.client.methods
+        .beginItemActivation(args)
+        .accounts({
+          itemClass: itemClassKey,
+          item: itemKey,
+          itemAccount: (accounts.itemAccount ||
+            (
+              await getAtaForMint(
+                args.itemMint,
+                (this.program.client.provider as AnchorProvider).wallet
+                  .publicKey
+              )
+            )[0]) as Address,
+          itemActivationMarker,
+          payer: (this.program.client.provider as AnchorProvider).wallet
+            .publicKey,
+          systemProgram: SystemProgram.programId,
+          rent: web3.SYSVAR_RENT_PUBKEY,
+          clock: web3.SYSVAR_CLOCK_PUBKEY,
+          validationProgram,
+        })
+        .remainingAccounts(remainingAccounts)
+        .instruction(),
+    ];
+  }
+
+  async endItemActivation(
+    args: EndItemActivationArgs,
+    accounts: EndItemActivationAccounts,
+    _additionalArgs: EndItemActivationAdditionalArgs = {}
+  ) {
+    const remainingAccounts =
+      await generateRemainingAccountsGivenPermissivenessToUse({
+        permissivenessToUse: args.usagePermissivenessToUse,
+        tokenMint: accounts.itemMint,
+        parentMint: args.itemClassMint,
+        parentIndex: args.classIndex,
+        parent: (await getItemPDA(args.itemClassMint, args.classIndex))[0],
+        metadataUpdateAuthority: accounts.metadataUpdateAuthority,
+        parentHolderOrTokenHolder: accounts.parentHolderOrTokenHolder,
+        program: this.program.client,
+      });
+
+    const itemClassKey = (
+      await getItemPDA(args.itemClassMint, args.classIndex)
+    )[0];
+
+    const itemActivationMarker = (
       await getItemActivationMarker({
         itemMint: accounts.itemMint,
+        itemAccount: accounts.itemAccount,
         index: args.index,
         usageIndex: new BN(args.usageIndex),
         amount: args.amount,
-      });
+      })
+    )[0];
+
+    const itemKey = (await getItemPDA(accounts.itemMint, args.index))[0];
 
     const instructions: TransactionInstruction[] = [];
     const itemTransferAuthority = accounts.itemTransferAuthority;
 
-    if (
-      accounts.itemAccount &&
-      accounts.itemAccount.equals(
-        (
-          await getAtaForMint(
-            accounts.itemMint,
-            (this.program.client.provider as AnchorProvider).wallet.publicKey
-          )
-        )[0]
-      )
-    ) {
-      if (!itemTransferAuthority) {
-        throw new Error("itemTransferAuthority must be specified if itemAccount is itemMint's ATA")
-      }
+    if (itemTransferAuthority) {
       instructions.push(
         Token.createApproveInstruction(
           TOKEN_PROGRAM_ID,
@@ -705,50 +831,32 @@ export class Instruction extends SolKitInstruction {
         )
       );
     }
-
-    const itemKey = (await getItemPDA(accounts.itemMint, args.index))[0];
-
-    const validationKey =
-      args.itemClass.object.itemClassData.config.usages?.[args.usageIndex]
-        .validation?.key;
-    const validationProgram: PublicKey = !!validationKey
-      ? new web3.PublicKey(validationKey)
-      : SystemProgram.programId;
-
     instructions.push(
       await this.program.client.methods
-        .beginItemActivation(args)
+        .endItemActivation(args)
         .accounts({
           itemClass: itemClassKey,
-          itemMint: accounts.itemMint,
           item: itemKey,
-          itemAccount: accounts.itemAccount as Address,
-          itemTransferAuthority: itemTransferAuthority?.publicKey,
+          itemMint: accounts.itemMint,
+          itemTransferAuthority: itemTransferAuthority
+            ? itemTransferAuthority.publicKey
+            : (this.program.client.provider as AnchorProvider).wallet.publicKey,
+          itemAccount:
+            accounts.itemAccount ||
+            (
+              await getAtaForMint(accounts.itemMint, accounts.originator)
+            )[0],
           itemActivationMarker,
-          payer: (this.program.client.provider as AnchorProvider).wallet
-            .publicKey,
-          playerProgram: PLAYER_ID,
-          systemProgram: SystemProgram.programId,
           tokenProgram: TOKEN_PROGRAM_ID,
-          rent: web3.SYSVAR_RENT_PUBKEY,
-          clock: web3.SYSVAR_CLOCK_PUBKEY,
-          validationProgram,
+          receiver:
+            accounts.originator ||
+            (this.program.client.provider as AnchorProvider).wallet.publicKey,
         })
         .remainingAccounts(remainingAccounts)
         .instruction()
     );
 
-    if (
-      accounts.itemAccount &&
-      accounts.itemAccount.equals(
-        (
-          await getAtaForMint(
-            accounts.itemMint,
-            (this.program.client.provider as AnchorProvider).wallet.publicKey
-          )
-        )[0]
-      )
-    ) {
+    if (itemTransferAuthority) {
       instructions.push(
         Token.createRevokeInstruction(
           TOKEN_PROGRAM_ID,
@@ -760,52 +868,6 @@ export class Instruction extends SolKitInstruction {
     }
 
     return instructions;
-  }
-
-  async endItemActivation(
-    args: EndItemActivationArgs,
-    accounts: EndItemActivationAccounts,
-    _additionalArgs: EndItemActivationAdditionalArgs = {}
-  ) {
-    const remainingAccounts =
-      await generateRemainingAccountsGivenPermissivenessToUse({
-        permissivenessToUse: args.usagePermissivenessToUse,
-        tokenMint: args.itemMint,
-        parentMint: args.itemClassMint,
-        parentIndex: args.classIndex,
-        parent: (await getItemPDA(args.itemClassMint, args.classIndex))[0],
-        metadataUpdateAuthority: accounts.metadataUpdateAuthority,
-        program: this.program.client,
-      });
-
-    const itemClassKey = (
-      await getItemPDA(args.itemClassMint, args.classIndex)
-    )[0];
-
-    const itemActivationMarker = (
-      await getItemActivationMarker({
-        itemMint: args.itemMint,
-        index: args.index,
-        usageIndex: new BN(args.usageIndex),
-        amount: args.amount,
-      })
-    )[0];
-
-    const itemKey = (await getItemPDA(args.itemMint, args.index))[0];
-    return [
-      await this.program.client.methods
-        .endItemActivation(args)
-        .accounts({
-          itemClass: itemClassKey,
-          item: itemKey,
-          itemActivationMarker,
-          receiver:
-            accounts.originator ||
-            (this.program.client.provider as AnchorProvider).wallet.publicKey,
-        })
-        .remainingAccounts(remainingAccounts)
-        .instruction(),
-    ];
   }
 
   async drainItemEscrow(
@@ -865,6 +927,7 @@ export class Instruction extends SolKitInstruction {
               )[0]
             : null,
         metadataUpdateAuthority: accounts.metadataUpdateAuthority,
+        parentHolderOrTokenHolder: accounts.parentHolderOrTokenHolder,
         program: this.program.client,
       });
 
@@ -925,26 +988,1013 @@ export class Instruction extends SolKitInstruction {
 
   async updateItem(
     args: UpdateItemArgs,
-    accounts: UpdateItemAccounts,
-    additionalArgs: UpdateItemAdditionalArgs
+    _accounts: UpdateItemAccounts = {},
+    _additionalArgs: UpdateItemAdditionalArgs = {}
   ) {
     const itemClassKey = (
       await getItemPDA(args.itemClassMint, args.classIndex)
     )[0];
 
     const itemKey = (await getItemPDA(args.itemMint, args.index))[0];
-
     return [
       await this.program.client.methods
         .updateItem(args)
         .accounts({
-          accounts: {
-            itemClass: itemClassKey,
-            item: itemKey,
-          },
+          itemClass: itemClassKey,
+          item: itemKey,
         })
         .instruction(),
     ];
+  }
+
+  //
+  // V1
+  //
+
+  async createItemClassV1(
+    args: CreateItemClassV1Args
+  ): Promise<[web3.PublicKey, web3.Keypair, web3.TransactionInstruction[]]> {
+    const items = web3.Keypair.generate();
+
+    const maxDepth = 16;
+    const maxBufferSize = 64;
+
+    const treeSpace = cmp.getConcurrentMerkleTreeAccountSize(
+      maxDepth,
+      maxBufferSize
+      //maxDepth // store max depth of tree in the canopy
+    );
+
+    const treeLamports =
+      await this.program.client.provider.connection.getMinimumBalanceForRentExemption(
+        treeSpace
+      );
+
+    const createMembersAccountIx = await web3.SystemProgram.createAccount({
+      fromPubkey: this.program.client.provider.publicKey!,
+      newAccountPubkey: items.publicKey,
+      lamports: treeLamports,
+      space: treeSpace,
+      programId: cmp.PROGRAM_ID,
+    });
+
+    const itemClass = Utils.PDA.getItemClassV1(items.publicKey);
+
+    const recipe = Utils.PDA.getRecipe(itemClass, new BN(0));
+
+    const ingredients: any[] = [];
+    for (const ingredientArg of args.recipeArgs.ingredientArgs) {
+      let degradationBuildEffect;
+      if (ingredientArg.buildEffect.degradation) {
+        degradationBuildEffect = {
+          on: { rate: ingredientArg.buildEffect.degradation.rate },
+        };
+      } else {
+        degradationBuildEffect = { off: {} };
+      }
+
+      let cooldownBuildEffect;
+      if (ingredientArg.buildEffect.cooldown) {
+        cooldownBuildEffect = {
+          on: { seconds: ingredientArg.buildEffect.cooldown.seconds },
+        };
+      } else {
+        cooldownBuildEffect = { off: {} };
+      }
+
+      const ingredient = {
+        itemClass: ingredientArg.itemClass,
+        requiredAmount: ingredientArg.requiredAmount,
+        buildEffect: {
+          degradation: degradationBuildEffect,
+          cooldown: cooldownBuildEffect,
+        },
+      };
+
+      ingredients.push(ingredient);
+    }
+
+    const ixArgs = {
+      recipeArgs: {
+        buildEnabled: args.recipeArgs.buildEnabled,
+        payment: args.recipeArgs.payment,
+        ingredients: ingredients,
+      },
+    };
+
+    const ix = await this.program.client.methods
+      .createItemClassV1(ixArgs)
+      .accounts({
+        items: items.publicKey,
+        itemClass: itemClass,
+        recipe: recipe,
+        authority: this.program.client.provider.publicKey!,
+        rent: web3.SYSVAR_RENT_PUBKEY,
+        accountCompression: cmp.PROGRAM_ID,
+        logWrapper: cmp.SPL_NOOP_PROGRAM_ID,
+        systemProgram: web3.SystemProgram.programId,
+      })
+      .instruction();
+
+    return [itemClass, items, [createMembersAccountIx, ix]];
+  }
+
+  async addItemsToItemClass(
+    accounts: AddItemsToItemClass
+  ): Promise<web3.TransactionInstruction[]> {
+    const itemClassData = await this.program.client.account.itemClassV1.fetch(
+      accounts.itemClass
+    );
+    const itemClassItems = new web3.PublicKey(itemClassData.items);
+
+    const ixns: web3.TransactionInstruction[] = [];
+    for (const itemMint of accounts.itemMints) {
+      const ix = await this.program.client.methods
+        .addItemToItemClass()
+        .accounts({
+          itemMint: itemMint,
+          itemClass: accounts.itemClass,
+          items: itemClassItems,
+          authority: this.program.client.provider.publicKey!,
+          logWrapper: cmp.SPL_NOOP_PROGRAM_ID,
+          accountCompression: cmp.SPL_ACCOUNT_COMPRESSION_PROGRAM_ID,
+        })
+        .instruction();
+
+      ixns.push(ix);
+    }
+
+    return ixns;
+  }
+
+  async startBuild(
+    accounts: StartBuildAccounts,
+    args: StartBuildArgs
+  ): Promise<web3.TransactionInstruction> {
+    const recipe = Utils.PDA.getRecipe(accounts.itemClass, args.recipeIndex);
+
+    const build = Utils.PDA.getBuild(accounts.itemClass, accounts.builder);
+
+    const ix = await this.program.client.methods
+      .startBuild(args)
+      .accounts({
+        build: build,
+        recipe: recipe,
+        itemClass: accounts.itemClass,
+        builder: accounts.builder,
+        rent: web3.SYSVAR_RENT_PUBKEY,
+        systemProgram: web3.SystemProgram.programId,
+      })
+      .instruction();
+
+    return ix;
+  }
+
+  async addIngredient(
+    accounts: AddIngredientAccounts,
+    args: AddIngredientArgs
+  ): Promise<web3.TransactionInstruction[]> {
+    const item = Utils.PDA.getItemV1(accounts.ingredientMint);
+    const build = Utils.PDA.getBuild(accounts.itemClass, accounts.builder);
+
+    // detect what type of token we are adding
+    const tokenStandard = await Utils.Item.getTokenStandard(
+      this.program.client.provider.connection,
+      accounts.ingredientMint
+    );
+
+    const ixns: web3.TransactionInstruction[] = [];
+    if (tokenStandard === Utils.Item.TokenStandard.ProgrammableNft) {
+      const pNftIxns = await this.addIngredientPnft(accounts, build, item);
+      ixns.push(...pNftIxns);
+    } else {
+      const ix = await this.addIngredientSpl(accounts, build, item, args);
+      ixns.push(ix);
+    }
+
+    return ixns;
+  }
+
+  private async addIngredientSpl(
+    accounts: AddIngredientAccounts,
+    build: web3.PublicKey,
+    item: web3.PublicKey,
+    args: AddIngredientArgs
+  ): Promise<web3.TransactionInstruction> {
+    const ingredientSource = await splToken.getAssociatedTokenAddress(
+      accounts.ingredientMint,
+      accounts.builder
+    );
+    const ingredientDestination = await splToken.getAssociatedTokenAddress(
+      accounts.ingredientMint,
+      build,
+      true
+    );
+
+    const ix = await this.program.client.methods
+      .addIngredientSpl(args)
+      .accounts({
+        ingredientMint: accounts.ingredientMint,
+        ingredientItemClass: accounts.ingredientItemClass,
+        ingredientSource: ingredientSource,
+        ingredientDestination: ingredientDestination,
+        build: build,
+        item: item,
+        builder: accounts.builder,
+        payer: accounts.payer,
+        rent: web3.SYSVAR_RENT_PUBKEY,
+        instructions: web3.SYSVAR_INSTRUCTIONS_PUBKEY,
+        systemProgram: web3.SystemProgram.programId,
+        tokenProgram: TOKEN_PROGRAM_ID,
+        associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
+      })
+      .instruction();
+
+    return ix;
+  }
+
+  private async addIngredientPnft(
+    accounts: AddIngredientAccounts,
+    build: web3.PublicKey,
+    item: web3.PublicKey
+  ): Promise<web3.TransactionInstruction[]> {
+    const [ingredientMetadata, _ingredientMetadataBump] =
+      web3.PublicKey.findProgramAddressSync(
+        [
+          Buffer.from("metadata"),
+          mpl.PROGRAM_ID.toBuffer(),
+          accounts.ingredientMint.toBuffer(),
+        ],
+        mpl.PROGRAM_ID
+      );
+
+    const ingredientMetadataData = await mpl.Metadata.fromAccountAddress(
+      this.program.client.provider.connection,
+      ingredientMetadata,
+      "confirmed"
+    );
+
+    const [ingredientME, _ingredientMEBump] =
+      web3.PublicKey.findProgramAddressSync(
+        [
+          Buffer.from("metadata"),
+          mpl.PROGRAM_ID.toBuffer(),
+          accounts.ingredientMint.toBuffer(),
+          Buffer.from("edition"),
+        ],
+        mpl.PROGRAM_ID
+      );
+
+    const ingredientSource = splToken.getAssociatedTokenAddressSync(
+      accounts.ingredientMint,
+      accounts.builder
+    );
+
+    const ingredientDestination = splToken.getAssociatedTokenAddressSync(
+      accounts.ingredientMint,
+      build,
+      true
+    );
+
+    const [ingredientSourceTokenRecord, _ingredientSourceTokenRecordBump] =
+      web3.PublicKey.findProgramAddressSync(
+        [
+          Buffer.from("metadata"),
+          mpl.PROGRAM_ID.toBuffer(),
+          accounts.ingredientMint.toBuffer(),
+          Buffer.from("token_record"),
+          ingredientSource.toBuffer(),
+        ],
+        mpl.PROGRAM_ID
+      );
+
+    const [
+      ingredientDestinationTokenRecord,
+      _ingredientDestinationTokenRecordBump,
+    ] = web3.PublicKey.findProgramAddressSync(
+      [
+        Buffer.from("metadata"),
+        mpl.PROGRAM_ID.toBuffer(),
+        accounts.ingredientMint.toBuffer(),
+        Buffer.from("token_record"),
+        ingredientDestination.toBuffer(),
+      ],
+      mpl.PROGRAM_ID
+    );
+
+    // double CU and fee
+
+    const increaseCUIx = web3.ComputeBudgetProgram.setComputeUnitLimit({
+      units: 400000,
+    });
+
+    const addPriorityFeeIx = web3.ComputeBudgetProgram.setComputeUnitPrice({
+      microLamports: 5000,
+    });
+
+    const ix = await this.program.client.methods
+      .addIngredientPnft()
+      .accounts({
+        ingredientMint: accounts.ingredientMint,
+        ingredientItemClass: accounts.ingredientItemClass,
+        ingredientMetadata: ingredientMetadata,
+        ingredientEdition: ingredientME,
+        authRules: ingredientMetadataData.programmableConfig.ruleSet,
+        ingredientSource: ingredientSource,
+        ingredientSourceTokenRecord: ingredientSourceTokenRecord,
+        ingredientDestination: ingredientDestination,
+        ingredientDestinationTokenRecord: ingredientDestinationTokenRecord,
+        build: build,
+        item: item,
+        payer: accounts.payer,
+        builder: accounts.builder,
+        rent: web3.SYSVAR_RENT_PUBKEY,
+        instructions: web3.SYSVAR_INSTRUCTIONS_PUBKEY,
+        systemProgram: web3.SystemProgram.programId,
+        tokenProgram: TOKEN_PROGRAM_ID,
+        associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
+        tokenMetadata: TOKEN_METADATA_PROGRAM_ID,
+        authRulesProgram: Constants.ProgramIds.MPL_AUTH_RULES_PROGRAM_ID,
+      })
+      .instruction();
+
+    return [increaseCUIx, addPriorityFeeIx, ix];
+  }
+
+  async verifyIngredient(
+    accounts: VerifyIngredientAccounts,
+    args: VerifyIngredientArgs
+  ): Promise<web3.TransactionInstruction> {
+    const ingredientItemClassData =
+      await this.program.client.account.itemClassV1.fetch(
+        accounts.ingredientItemClass
+      );
+    const ingredientItemClassItems = new web3.PublicKey(
+      ingredientItemClassData.items
+    );
+
+    const build = Utils.PDA.getBuild(accounts.itemClass, accounts.builder);
+
+    const proofAsRemainingAccounts = [];
+    for (const node of args.proof) {
+      const nodeAccount = {
+        pubkey: new web3.PublicKey(node),
+        isSigner: false,
+        isWritable: false,
+      };
+      proofAsRemainingAccounts.push(nodeAccount);
+    }
+
+    const ixArgs = {
+      root: args.root,
+      leafIndex: args.leafIndex,
+    };
+
+    const ix = await this.program.client.methods
+      .verifyIngredient(ixArgs)
+      .accounts({
+        ingredientMint: accounts.ingredientMint,
+        ingredientItemClass: accounts.ingredientItemClass,
+        ingredientItemClassItems: ingredientItemClassItems,
+        build: build,
+        payer: accounts.payer,
+        logWrapper: cmp.SPL_NOOP_PROGRAM_ID,
+        accountCompression: cmp.SPL_ACCOUNT_COMPRESSION_PROGRAM_ID,
+      })
+      .remainingAccounts(proofAsRemainingAccounts)
+      .instruction();
+
+    return ix;
+  }
+
+  async verifyIngredientTest(
+    accounts: VerifyIngredientTestAccounts,
+    args: VerifyIngredientArgs
+  ): Promise<web3.TransactionInstruction> {
+    const ingredientItemClassData =
+      await this.program.client.account.itemClassV1.fetch(
+        accounts.ingredientItemClass
+      );
+    const ingredientItemClassItems = new web3.PublicKey(
+      ingredientItemClassData.items
+    );
+
+    const proofAsRemainingAccounts = [];
+    for (const node of args.proof) {
+      const nodeAccount = {
+        pubkey: new web3.PublicKey(node),
+        isSigner: false,
+        isWritable: false,
+      };
+      proofAsRemainingAccounts.push(nodeAccount);
+    }
+
+    const ixArgs = {
+      root: Buffer.from(args.root.toString()),
+      leafIndex: args.leafIndex,
+    };
+
+    const ix = await this.program.client.methods
+      .verifyIngredientTest(ixArgs)
+      .accounts({
+        ingredientMint: accounts.ingredientMint,
+        ingredientItemClass: accounts.ingredientItemClass,
+        ingredientItemClassItems: ingredientItemClassItems,
+        payer: accounts.payer,
+        logWrapper: cmp.SPL_NOOP_PROGRAM_ID,
+        accountCompression: cmp.SPL_ACCOUNT_COMPRESSION_PROGRAM_ID,
+      })
+      .remainingAccounts(proofAsRemainingAccounts)
+      .instruction();
+
+    return ix;
+  }
+
+  async completeBuild(
+    accounts: CompleteBuildAccounts,
+    args: CompleteBuildArgs
+  ): Promise<web3.TransactionInstruction> {
+    const buildData = await this.program.client.account.build.fetch(
+      accounts.build
+    );
+
+    const itemClass = new web3.PublicKey(buildData.itemClass);
+
+    const itemClassData = await this.program.client.account.itemClassV1.fetch(
+      itemClass
+    );
+    const itemClassItems = new web3.PublicKey(itemClassData.items);
+
+    const proofAsRemainingAccounts = [];
+    for (const node of args.proof) {
+      const nodeAccount = {
+        pubkey: new web3.PublicKey(node),
+        isSigner: false,
+        isWritable: false,
+      };
+      proofAsRemainingAccounts.push(nodeAccount);
+    }
+
+    const ixArgs = {
+      root: args.root,
+      leafIndex: args.leafIndex,
+    };
+
+    const ix = await this.program.client.methods
+      .completeBuild(ixArgs)
+      .accounts({
+        itemMint: accounts.itemMint,
+        itemClass: itemClass,
+        itemClassItems: itemClassItems,
+        build: accounts.build,
+        payer: accounts.payer,
+        logWrapper: cmp.SPL_NOOP_PROGRAM_ID,
+        accountCompression: cmp.SPL_ACCOUNT_COMPRESSION_PROGRAM_ID,
+      })
+      .remainingAccounts(proofAsRemainingAccounts)
+      .instruction();
+
+    return ix;
+  }
+
+  async receiveItem(
+    accounts: ReceiveItemAccounts
+  ): Promise<web3.TransactionInstruction[]> {
+    const buildData = await this.program.client.account.build.fetch(
+      accounts.build
+    );
+
+    const itemClass = new web3.PublicKey(buildData.itemClass);
+    const itemMint = new web3.PublicKey(buildData.itemMint);
+    const builder = new web3.PublicKey(buildData.builder);
+
+    const [itemMetadata, _itemMetadataBump] =
+      web3.PublicKey.findProgramAddressSync(
+        [
+          Buffer.from("metadata"),
+          mpl.PROGRAM_ID.toBuffer(),
+          itemMint.toBuffer(),
+        ],
+        mpl.PROGRAM_ID
+      );
+    const itemMetadataData = await mpl.Metadata.fromAccountAddress(
+      this.program.client.provider.connection,
+      itemMetadata,
+      "confirmed"
+    );
+
+    const [itemME, _itemMEBump] = web3.PublicKey.findProgramAddressSync(
+      [
+        Buffer.from("metadata"),
+        mpl.PROGRAM_ID.toBuffer(),
+        itemMint.toBuffer(),
+        Buffer.from("edition"),
+      ],
+      mpl.PROGRAM_ID
+    );
+
+    const itemSource = splToken.getAssociatedTokenAddressSync(
+      itemMint,
+      itemClass,
+      true
+    );
+    const itemDestination = await splToken.getAssociatedTokenAddress(
+      itemMint,
+      builder
+    );
+
+    const [itemSourceTokenRecord, _itemSourceTokenRecordBump] =
+      web3.PublicKey.findProgramAddressSync(
+        [
+          Buffer.from("metadata"),
+          mpl.PROGRAM_ID.toBuffer(),
+          itemMint.toBuffer(),
+          Buffer.from("token_record"),
+          itemSource.toBuffer(),
+        ],
+        mpl.PROGRAM_ID
+      );
+
+    const [itemDestinationTokenRecord, _itemDestinationTokenRecordBump] =
+      web3.PublicKey.findProgramAddressSync(
+        [
+          Buffer.from("metadata"),
+          mpl.PROGRAM_ID.toBuffer(),
+          itemMint.toBuffer(),
+          Buffer.from("token_record"),
+          itemDestination.toBuffer(),
+        ],
+        mpl.PROGRAM_ID
+      );
+
+    // double CU and fee
+
+    const increaseCUIx = web3.ComputeBudgetProgram.setComputeUnitLimit({
+      units: 400000,
+    });
+
+    const addPriorityFeeIx = web3.ComputeBudgetProgram.setComputeUnitPrice({
+      microLamports: 5000,
+    });
+
+    const ix = await this.program.client.methods
+      .receiveItem()
+      .accounts({
+        itemMint: itemMint,
+        itemMetadata: itemMetadata,
+        itemEdition: itemME,
+        authRules: itemMetadataData.programmableConfig.ruleSet,
+        itemSource: itemSource,
+        itemSourceTokenRecord: itemSourceTokenRecord,
+        itemDestination: itemDestination,
+        itemDestinationTokenRecord: itemDestinationTokenRecord,
+        itemClass: itemClass,
+        build: accounts.build,
+        builder: builder,
+        payer: accounts.payer,
+        rent: web3.SYSVAR_RENT_PUBKEY,
+        instructions: web3.SYSVAR_INSTRUCTIONS_PUBKEY,
+        systemProgram: web3.SystemProgram.programId,
+        tokenProgram: TOKEN_PROGRAM_ID,
+        associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
+        tokenMetadata: TOKEN_METADATA_PROGRAM_ID,
+        authRulesProgram: MPL_AUTH_RULES_PROGRAM_ID,
+      })
+      .instruction();
+
+    return [increaseCUIx, addPriorityFeeIx, ix];
+  }
+
+  async applyBuildEffect(
+    accounts: ApplyBuildEffectAccounts
+  ): Promise<web3.TransactionInstruction> {
+    const item = Utils.PDA.getItemV1(accounts.ingredientMint);
+
+    const ix = await this.program.client.methods
+      .applyBuildEffect()
+      .accounts({
+        item: item,
+        itemMint: accounts.ingredientMint,
+        build: accounts.build,
+        payer: accounts.payer,
+      })
+      .instruction();
+    return ix;
+  }
+
+  async returnIngredient(
+    accounts: ReturnIngredientAccounts
+  ): Promise<web3.TransactionInstruction[]> {
+    const item = Utils.PDA.getItemV1(accounts.ingredientMint);
+
+    // detect what type of token we are adding
+    const tokenStandard = await Utils.Item.getTokenStandard(
+      this.program.client.provider.connection,
+      accounts.ingredientMint
+    );
+
+    const ixns: web3.TransactionInstruction[] = [];
+    if (tokenStandard === Utils.Item.TokenStandard.ProgrammableNft) {
+      const pNftIxns = await this.returnIngredientPNft(
+        accounts,
+        accounts.build,
+        item
+      );
+      ixns.push(...pNftIxns);
+    } else {
+      const ix = await this.returnIngredientSpl(accounts, accounts.build, item);
+      ixns.push(ix);
+    }
+
+    return ixns;
+  }
+
+  private async returnIngredientPNft(
+    accounts: ReturnIngredientAccounts,
+    build: web3.PublicKey,
+    item: web3.PublicKey
+  ): Promise<web3.TransactionInstruction[]> {
+    const [itemMetadata, _itemMetadataBump] =
+      web3.PublicKey.findProgramAddressSync(
+        [
+          Buffer.from("metadata"),
+          mpl.PROGRAM_ID.toBuffer(),
+          accounts.ingredientMint.toBuffer(),
+        ],
+        mpl.PROGRAM_ID
+      );
+
+    const itemMetadataData = await mpl.Metadata.fromAccountAddress(
+      this.program.client.provider.connection,
+      itemMetadata,
+      "confirmed"
+    );
+
+    const [itemME, _itemMEBump] = web3.PublicKey.findProgramAddressSync(
+      [
+        Buffer.from("metadata"),
+        mpl.PROGRAM_ID.toBuffer(),
+        accounts.ingredientMint.toBuffer(),
+        Buffer.from("edition"),
+      ],
+      mpl.PROGRAM_ID
+    );
+
+    const buildData = await this.program.client.account.build.fetch(build);
+    const builder = new web3.PublicKey(buildData.builder);
+
+    const itemSource = await splToken.getAssociatedTokenAddress(
+      accounts.ingredientMint,
+      build,
+      true
+    );
+    const itemDestination = await splToken.getAssociatedTokenAddress(
+      accounts.ingredientMint,
+      builder
+    );
+
+    const [itemSourceTokenRecord, _itemSourceTokenRecordBump] =
+      web3.PublicKey.findProgramAddressSync(
+        [
+          Buffer.from("metadata"),
+          mpl.PROGRAM_ID.toBuffer(),
+          accounts.ingredientMint.toBuffer(),
+          Buffer.from("token_record"),
+          itemSource.toBuffer(),
+        ],
+        mpl.PROGRAM_ID
+      );
+
+    const [itemDestinationTokenRecord, _itemDestinationTokenRecordBump] =
+      web3.PublicKey.findProgramAddressSync(
+        [
+          Buffer.from("metadata"),
+          mpl.PROGRAM_ID.toBuffer(),
+          accounts.ingredientMint.toBuffer(),
+          Buffer.from("token_record"),
+          itemDestination.toBuffer(),
+        ],
+        mpl.PROGRAM_ID
+      );
+
+    // double CU and fee
+
+    const increaseCUIx = web3.ComputeBudgetProgram.setComputeUnitLimit({
+      units: 400000,
+    });
+
+    const addPriorityFeeIx = web3.ComputeBudgetProgram.setComputeUnitPrice({
+      microLamports: 5000,
+    });
+
+    const ix = await this.program.client.methods
+      .returnIngredientPnft()
+      .accounts({
+        item: item,
+        itemMint: accounts.ingredientMint,
+        itemMetadata: itemMetadata,
+        itemEdition: itemME,
+        authRules: itemMetadataData.programmableConfig.ruleSet,
+        itemSource: itemSource,
+        itemSourceTokenRecord: itemSourceTokenRecord,
+        itemDestination: itemDestination,
+        itemDestinationTokenRecord: itemDestinationTokenRecord,
+        build: build,
+        builder: builder,
+        payer: accounts.payer,
+        rent: web3.SYSVAR_RENT_PUBKEY,
+        instructions: web3.SYSVAR_INSTRUCTIONS_PUBKEY,
+        systemProgram: web3.SystemProgram.programId,
+        tokenProgram: TOKEN_PROGRAM_ID,
+        associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
+        tokenMetadata: TOKEN_METADATA_PROGRAM_ID,
+        authRulesProgram: Constants.ProgramIds.MPL_AUTH_RULES_PROGRAM_ID,
+      })
+      .instruction();
+
+    return [increaseCUIx, addPriorityFeeIx, ix];
+  }
+
+  private async returnIngredientSpl(
+    accounts: ReturnIngredientAccounts,
+    build: web3.PublicKey,
+    item: web3.PublicKey
+  ): Promise<web3.TransactionInstruction> {
+    const buildData = await this.program.client.account.build.fetch(build);
+    const builder = new web3.PublicKey(buildData.builder);
+
+    const itemSource = await splToken.getAssociatedTokenAddress(
+      accounts.ingredientMint,
+      build,
+      true
+    );
+    const itemDestination = await splToken.getAssociatedTokenAddress(
+      accounts.ingredientMint,
+      builder
+    );
+
+    const ix = await this.program.client.methods
+      .returnIngredientSpl()
+      .accounts({
+        item: item,
+        itemMint: accounts.ingredientMint,
+        itemSource: itemSource,
+        itemDestination: itemDestination,
+        build: build,
+        builder: builder,
+        payer: accounts.payer,
+        rent: web3.SYSVAR_RENT_PUBKEY,
+        systemProgram: web3.SystemProgram.programId,
+        tokenProgram: TOKEN_PROGRAM_ID,
+        associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
+      })
+      .instruction();
+    return ix;
+  }
+
+  async destroyIngredient(
+    accounts: DestroyIngredientAccounts
+  ): Promise<web3.TransactionInstruction[]> {
+    const item = Utils.PDA.getItemV1(accounts.ingredientMint);
+
+    const buildData = await this.program.client.account.build.fetch(
+      accounts.build
+    );
+    const builder = new web3.PublicKey(buildData.builder);
+    const outputItemClass = new web3.PublicKey(buildData.itemClass);
+
+    const outputItemClassData =
+      await this.program.client.account.itemClassV1.fetch(outputItemClass);
+    const outputItemClassAuthority = new web3.PublicKey(
+      outputItemClassData.authority
+    );
+
+    const tokenStandard = await Utils.Item.getTokenStandard(
+      this.program.client.provider.connection,
+      accounts.ingredientMint
+    );
+
+    const itemSource = await splToken.getAssociatedTokenAddress(
+      accounts.ingredientMint,
+      accounts.build,
+      true
+    );
+
+    const ixns: web3.TransactionInstruction[] = [];
+    if (tokenStandard === Utils.Item.TokenStandard.ProgrammableNft) {
+      const pNftIx = await this.destroyIngredientPnft(
+        accounts,
+        item,
+        itemSource
+      );
+      ixns.push(pNftIx);
+    } else {
+      const ix = await this.destroyIngredientSpl(
+        accounts,
+        item,
+        builder,
+        itemSource
+      );
+      ixns.push(ix);
+    }
+
+    return ixns;
+  }
+
+  private async destroyIngredientPnft(
+    accounts: DestroyIngredientAccounts,
+    item: web3.PublicKey,
+    itemAta: web3.PublicKey
+  ): Promise<web3.TransactionInstruction> {
+    const [itemMetadata, _itemMetadataBump] =
+      web3.PublicKey.findProgramAddressSync(
+        [
+          Buffer.from("metadata"),
+          mpl.PROGRAM_ID.toBuffer(),
+          accounts.ingredientMint.toBuffer(),
+        ],
+        mpl.PROGRAM_ID
+      );
+
+    const [itemME, _itemMEBump] = web3.PublicKey.findProgramAddressSync(
+      [
+        Buffer.from("metadata"),
+        mpl.PROGRAM_ID.toBuffer(),
+        accounts.ingredientMint.toBuffer(),
+        Buffer.from("edition"),
+      ],
+      mpl.PROGRAM_ID
+    );
+
+    const [itemTokenRecord, _itemTokenRecordBump] =
+      web3.PublicKey.findProgramAddressSync(
+        [
+          Buffer.from("metadata"),
+          mpl.PROGRAM_ID.toBuffer(),
+          accounts.ingredientMint.toBuffer(),
+          Buffer.from("token_record"),
+          itemAta.toBuffer(),
+        ],
+        mpl.PROGRAM_ID
+      );
+
+    const itemMetadataData = await mpl.Metadata.fromAccountAddress(
+      this.program.client.provider.connection,
+      itemMetadata
+    );
+
+    const [collectionMetadata, _collectionMetadataBump] =
+      web3.PublicKey.findProgramAddressSync(
+        [
+          Buffer.from("metadata"),
+          mpl.PROGRAM_ID.toBuffer(),
+          itemMetadataData.collection.key.toBuffer(),
+        ],
+        mpl.PROGRAM_ID
+      );
+
+    const ix = await this.program.client.methods
+      .destroyIngredientPnft()
+      .accounts({
+        item: item,
+        itemMint: accounts.ingredientMint,
+        itemMetadata: itemMetadata,
+        collectionMetadata: collectionMetadata,
+        itemEdition: itemME,
+        itemAta: itemAta,
+        itemTokenRecord: itemTokenRecord,
+        build: accounts.build,
+        payer: accounts.payer,
+        rent: web3.SYSVAR_RENT_PUBKEY,
+        instructions: web3.SYSVAR_INSTRUCTIONS_PUBKEY,
+        tokenMetadata: TOKEN_METADATA_PROGRAM_ID,
+      })
+      .instruction();
+
+    return ix;
+  }
+
+  private async destroyIngredientSpl(
+    accounts: DestroyIngredientAccounts,
+    item: web3.PublicKey,
+    builder: web3.PublicKey,
+    itemSource: web3.PublicKey
+  ): Promise<web3.TransactionInstruction> {
+    const ix = await this.program.client.methods
+      .destroyIngredientSpl()
+      .accounts({
+        item: item,
+        itemMint: accounts.ingredientMint,
+        itemSource: itemSource,
+        build: accounts.build,
+        builder: builder,
+        payer: accounts.payer,
+        tokenProgram: TOKEN_PROGRAM_ID,
+      })
+      .instruction();
+
+    return ix;
+  }
+
+  async createRecipe(
+    accounts: CreateRecipeAccounts,
+    args: CreateRecipeArgs
+  ): Promise<web3.TransactionInstruction> {
+    const ingredients: any[] = [];
+    for (const ingredientArg of args.args.ingredientArgs) {
+      let degradationBuildEffect;
+      if (ingredientArg.buildEffect.degradation) {
+        degradationBuildEffect = {
+          on: { rate: ingredientArg.buildEffect.degradation.rate },
+        };
+      } else {
+        degradationBuildEffect = { off: {} };
+      }
+
+      let cooldownBuildEffect;
+      if (ingredientArg.buildEffect.cooldown) {
+        cooldownBuildEffect = {
+          on: { seconds: ingredientArg.buildEffect.cooldown.seconds },
+        };
+      } else {
+        cooldownBuildEffect = { off: {} };
+      }
+
+      const ingredient = {
+        itemClass: ingredientArg.itemClass,
+        requiredAmount: ingredientArg.requiredAmount,
+        buildEffect: {
+          degradation: degradationBuildEffect,
+          cooldown: cooldownBuildEffect,
+        },
+      };
+
+      ingredients.push(ingredient);
+    }
+
+    const ixArgs = {
+      buildEnabled: args.args.buildEnabled,
+      ingredients: ingredients,
+      payment: args.args.payment,
+    };
+
+    const itemClassData = await this.program.client.account.itemClassV1.fetch(
+      accounts.itemClass
+    );
+
+    // get new recipe pda based off item class recipe index
+    const newRecipe = Utils.PDA.getRecipe(
+      accounts.itemClass,
+      (itemClassData.recipeIndex as BN).add(new BN(1))
+    );
+
+    const ix = await this.program.client.methods
+      .createRecipe(ixArgs)
+      .accounts({
+        recipe: newRecipe,
+        itemClass: accounts.itemClass,
+        authority: accounts.authority,
+        rent: web3.SYSVAR_RENT_PUBKEY,
+        systemProgram: web3.SystemProgram.programId,
+      })
+      .instruction();
+    return ix;
+  }
+
+  async closeBuild(
+    accounts: CloseBuildAccounts
+  ): Promise<web3.TransactionInstruction> {
+    const buildData = await this.program.client.account.build.fetch(
+      accounts.build
+    );
+    const builder = new web3.PublicKey(buildData.builder);
+
+    const ix = await this.program.client.methods
+      .closeBuild()
+      .accounts({
+        build: accounts.build,
+        builder: builder,
+        payer: accounts.payer,
+        systemProgram: web3.SystemProgram.programId,
+      })
+      .instruction();
+
+    return ix;
+  }
+
+  async addPayment(
+    accounts: AddPaymentAccounts
+  ): Promise<web3.TransactionInstruction> {
+    const ix = await this.program.client.methods
+      .addPayment()
+      .accounts({
+        build: accounts.build,
+        builder: accounts.builder,
+        treasury: accounts.treasury,
+        systemProgram: web3.SystemProgram.programId,
+      })
+      .instruction();
+    return ix;
   }
 }
 
@@ -964,9 +2014,12 @@ export interface CreateItemClassAccounts {
   itemMint: web3.PublicKey;
   parent: web3.PublicKey | null;
   parentMint: web3.PublicKey | null;
+  parentOfParentClass: web3.PublicKey | null;
   parentOfParentClassMint: web3.PublicKey | null;
   metadataUpdateAuthority: web3.PublicKey | null;
   parentUpdateAuthority: web3.PublicKey | null;
+  mintAuthority?: web3.PublicKey | null;
+  parentHolderOrTokenHolder?: web3.PublicKey;
 }
 
 export interface CreateItemClassAdditionalArgs {}
@@ -983,6 +2036,7 @@ export interface UpdateItemClassAccounts {
   parent: web3.PublicKey | null;
   parentMint: web3.PublicKey | null;
   metadataUpdateAuthority: web3.PublicKey | null;
+  parentHolderOrTokenHolder?: web3.PublicKey;
 }
 
 export interface UpdateItemClassAdditionalArgs {
@@ -993,7 +2047,7 @@ export interface CreateItemEscrowArgs {
   classIndex: BN;
   parentClassIndex: null | BN;
   craftEscrowIndex: BN;
-  componentScope: String;
+  componentScope: string;
   amountToMake: BN;
   namespaceIndex: BN | null;
   buildPermissivenessToUse: null | AnchorPermissivenessType;
@@ -1007,6 +2061,8 @@ export interface CreateItemEscrowAccounts {
   newItemTokenHolder: web3.PublicKey | null;
   parentMint: web3.PublicKey | null;
   metadataUpdateAuthority: web3.PublicKey | null;
+  mintAuthority?: web3.PublicKey | null;
+  parentHolderOrTokenHolder?: web3.PublicKey;
 }
 
 export interface CreateItemEscrowAdditionalArgs {}
@@ -1016,7 +2072,7 @@ export interface CompleteItemEscrowBuildPhaseArgs {
   newItemIndex: BN;
   parentClassIndex: null | BN;
   craftEscrowIndex: BN;
-  componentScope: String;
+  componentScope: string;
   amountToMake: BN;
   space: BN;
   itemClassMint: web3.PublicKey;
@@ -1033,6 +2089,7 @@ export interface CompleteItemEscrowBuildPhaseAccounts {
   newItemTokenHolder: web3.PublicKey | null;
   parentMint: web3.PublicKey | null;
   metadataUpdateAuthority: web3.PublicKey | null;
+  parentHolderOrTokenHolder?: web3.PublicKey;
 }
 
 export interface CompleteItemEscrowBuildPhaseAdditionalArgs {}
@@ -1041,14 +2098,16 @@ export interface DeactivateItemEscrowArgs {
   classIndex: BN;
   parentClassIndex: null | BN;
   craftEscrowIndex: BN;
-  componentScope: String;
+  componentScope: string;
   amountToMake: BN;
   itemClassMint: web3.PublicKey;
   newItemMint: web3.PublicKey;
   newItemToken: web3.PublicKey;
 }
 
-export interface DeactivateItemEscrowAccounts {}
+export interface DeactivateItemEscrowAccounts {
+  parentHolderOrTokenHolder?: web3.PublicKey;
+}
 
 export interface DeactivateItemEscrowAdditionalArgs {}
 
@@ -1063,7 +2122,10 @@ export interface UpdateValidForUseIfWarmupPassedArgs {
   usage: null;
 }
 
-export interface UpdateValidForUseIfWarmupPassedAccounts {}
+export interface UpdateValidForUseIfWarmupPassedAccounts {
+  itemAccount: web3.PublicKey | null;
+  parentHolderOrTokenHolder?: web3.PublicKey;
+}
 
 export interface UpdateValidForUseIfWarmupPassedAdditionalArgs {}
 
@@ -1074,7 +2136,7 @@ export interface AddCraftItemToEscrowArgs {
   craftEscrowIndex: BN;
   craftItemClassIndex: BN;
   craftItemClassMint: web3.PublicKey;
-  componentScope: String;
+  componentScope: string;
   amountToMake: BN;
   amountToContributeFromThisContributor: BN;
   newItemMint: web3.PublicKey;
@@ -1107,6 +2169,7 @@ export interface AddCraftItemToEscrowAccounts {
   parentMint: web3.PublicKey | null;
   metadataUpdateAuthority: web3.PublicKey | null;
   craftItemTransferAuthority: web3.PublicKey;
+  parentHolderOrTokenHolder?: web3.PublicKey;
 }
 
 export interface AddCraftItemToEscrowAdditionalArgs {}
@@ -1120,7 +2183,7 @@ export interface RemoveCraftItemFromEscrowArgs {
   craftEscrowIndex: BN;
   craftItemClassIndex: BN;
   craftItemClassMint: web3.PublicKey;
-  componentScope: String;
+  componentScope: string;
   amountToMake: BN;
   amountContributedFromThisContributor: BN;
   newItemMint: web3.PublicKey;
@@ -1141,6 +2204,7 @@ export interface RemoveCraftItemFromEscrowAccounts {
   newItemTokenHolder: web3.PublicKey | null;
   parentMint: web3.PublicKey | null;
   metadataUpdateAuthority: web3.PublicKey | null;
+  parentHolderOrTokenHolder?: web3.PublicKey;
 }
 
 export interface RemoveCraftItemFromEscrowAdditionalArgs {}
@@ -1149,19 +2213,20 @@ export interface BeginItemActivationArgs {
   classIndex: BN;
   index: BN;
   itemClassMint: web3.PublicKey;
+  itemMint: web3.PublicKey;
   itemMarkerSpace: number;
   usagePermissivenessToUse: null | AnchorPermissivenessType;
   amount: BN;
   usageIndex: number;
   usageInfo: null;
   itemClass: ItemClassWrapper;
+  target: web3.PublicKey | null;
 }
 
 export interface BeginItemActivationAccounts {
-  itemMint: web3.PublicKey;
   itemAccount: null | web3.PublicKey;
-  itemTransferAuthority: null | web3.Keypair;
   metadataUpdateAuthority: web3.PublicKey | null;
+  parentHolderOrTokenHolder?: web3.PublicKey;
 }
 
 export interface BeginItemActivationAdditionalArgs {}
@@ -1169,18 +2234,20 @@ export interface BeginItemActivationAdditionalArgs {}
 export interface EndItemActivationArgs {
   classIndex: BN;
   index: BN;
-  itemMint: web3.PublicKey;
   itemClassMint: web3.PublicKey;
   usagePermissivenessToUse: null | AnchorPermissivenessType;
   amount: BN;
   usageIndex: number;
-  usageProof: null | web3.PublicKey[];
-  usage: null;
+  usageInfo: null;
 }
 
 export interface EndItemActivationAccounts {
   originator: web3.PublicKey;
+  itemMint: web3.PublicKey;
+  itemAccount: null | web3.PublicKey;
+  itemTransferAuthority: null | web3.Keypair;
   metadataUpdateAuthority: web3.PublicKey | null;
+  parentHolderOrTokenHolder?: web3.PublicKey;
 }
 
 export interface EndItemActivationAdditionalArgs {}
@@ -1189,7 +2256,7 @@ export interface DrainItemEscrowArgs {
   classIndex: BN;
   parentClassIndex: null | BN;
   craftEscrowIndex: BN;
-  componentScope: String;
+  componentScope: string;
   amountToMake: BN;
   itemClassMint: web3.PublicKey;
   newItemMint: web3.PublicKey;
@@ -1198,6 +2265,7 @@ export interface DrainItemEscrowArgs {
 
 export interface DrainItemEscrowAccounts {
   originator: web3.PublicKey | null;
+  parentHolderOrTokenHolder?: web3.PublicKey;
 }
 
 export interface DrainItemEscrowAdditionalArgs {}
@@ -1206,7 +2274,7 @@ export interface StartItemEscrowBuildPhaseArgs {
   classIndex: BN;
   parentClassIndex: null | BN;
   craftEscrowIndex: BN;
-  componentScope: String;
+  componentScope: string;
   amountToMake: BN;
   itemClassMint: web3.PublicKey;
   originator: web3.PublicKey;
@@ -1221,6 +2289,7 @@ export interface StartItemEscrowBuildPhaseAccounts {
   newItemToken: web3.PublicKey | null;
   newItemTokenHolder: web3.PublicKey | null;
   parentMint: web3.PublicKey | null;
+  parentHolderOrTokenHolder?: web3.PublicKey;
   metadataUpdateAuthority: web3.PublicKey | null;
 }
 
@@ -1236,3 +2305,150 @@ export interface UpdateItemArgs {
 export interface UpdateItemAccounts {}
 
 export interface UpdateItemAdditionalArgs {}
+
+//
+// V1
+//
+
+export interface CreateItemClassV1Args {
+  recipeArgs: RecipeArgs;
+}
+
+export interface RecipeArgs {
+  buildEnabled: boolean;
+  payment: Payment | null;
+  ingredientArgs: RecipeIngredientDataArgs[];
+}
+
+export interface PaymentState {
+  paid: boolean;
+  paymentDetails: Payment;
+}
+
+export interface Payment {
+  treasury: web3.PublicKey;
+  amount: BN;
+}
+
+export interface RecipeIngredientDataArgs {
+  itemClass: web3.PublicKey;
+  requiredAmount: BN;
+  buildEffect: BuildEffect;
+}
+
+export interface BuildEffect {
+  degradation: Degradation | null;
+  cooldown: Cooldown | null;
+}
+
+export interface Degradation {
+  rate: BN;
+}
+
+export interface Cooldown {
+  seconds: BN;
+}
+
+export interface StartBuildAccounts {
+  itemClass: web3.PublicKey;
+  builder: web3.PublicKey;
+}
+
+export interface StartBuildArgs {
+  recipeIndex: BN;
+}
+
+export interface AddIngredientAccounts {
+  ingredientMint: web3.PublicKey;
+  ingredientItemClass: web3.PublicKey;
+  itemClass: web3.PublicKey;
+  payer: web3.PublicKey;
+  builder: web3.PublicKey;
+}
+
+export interface AddIngredientArgs {
+  amount: BN;
+}
+
+export interface VerifyIngredientAccounts {
+  ingredientMint: web3.PublicKey;
+  ingredientItemClass: web3.PublicKey;
+  itemClass: web3.PublicKey;
+  payer: web3.PublicKey;
+  builder: web3.PublicKey;
+}
+
+export interface VerifyIngredientArgs {
+  root: Buffer;
+  leafIndex: number;
+  proof: Buffer[];
+}
+
+export interface VerifyIngredientTestAccounts {
+  ingredientMint: web3.PublicKey;
+  ingredientItemClass: web3.PublicKey;
+  payer: web3.PublicKey;
+}
+
+export interface CompleteBuildAccounts {
+  itemMint: web3.PublicKey;
+  payer: web3.PublicKey;
+  build: web3.PublicKey;
+}
+
+export interface CompleteBuildArgs {
+  root: Buffer;
+  leafIndex: number;
+  proof: Buffer[];
+}
+
+export interface ReceiveItemAccounts {
+  build: web3.PublicKey;
+  payer: web3.PublicKey;
+}
+
+export interface AddItemsToItemClass {
+  itemClass: web3.PublicKey;
+  itemMints: web3.PublicKey[];
+}
+
+export interface ApplyBuildEffectAccounts {
+  ingredientMint: web3.PublicKey;
+  ingredientItemClass: web3.PublicKey;
+  build: web3.PublicKey;
+  payer: web3.PublicKey;
+}
+
+export interface ReturnIngredientAccounts {
+  ingredientMint: web3.PublicKey;
+  ingredientItemClass: web3.PublicKey;
+  build: web3.PublicKey;
+  payer: web3.PublicKey;
+}
+
+export interface CreateRecipeAccounts {
+  itemClass: web3.PublicKey;
+  authority: web3.PublicKey;
+}
+
+export interface CreateRecipeArgs {
+  args: RecipeArgs;
+}
+
+export interface DestroyIngredientAccounts {
+  ingredientMint: web3.PublicKey;
+  ingredientItemClass: web3.PublicKey;
+  payer: web3.PublicKey;
+  build: web3.PublicKey;
+}
+
+export interface CloseBuildAccounts {
+  build: web3.PublicKey;
+  payer: web3.PublicKey;
+}
+
+export interface AddPaymentAccounts {
+  build: web3.PublicKey;
+  builder: web3.PublicKey;
+  treasury: web3.PublicKey;
+}

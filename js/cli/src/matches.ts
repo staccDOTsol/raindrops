@@ -2,21 +2,20 @@
 import * as fs from "fs";
 import { program } from "commander";
 import log from "loglevel";
-import BN from "bn.js";
-import { web3 } from "@project-serum/anchor";
+import { web3, BN, Wallet as AnchorWallet } from "@project-serum/anchor";
 
+import { Wallet } from "@raindrop-studios/sol-command";
 import {
- Wallet
-} from "@raindrop-studios/sol-command";
-import {
-  getMatchesProgram,
   Utils,
-  State
+  State,
+  Instructions,
+  MatchesProgram,
 } from "@raindrops-protocol/raindrops";
 
 const { loadWalletKey } = Wallet;
-const { PDA } = Utils
+const { PDA } = Utils;
 import MatchesState = State.Matches;
+import NodeWallet from "@project-serum/anchor/dist/cjs/nodewallet";
 
 programCommand("create_match")
   .requiredOption(
@@ -37,38 +36,41 @@ programCommand("create_match")
     //@ts-ignore
     const config = JSON.parse(configString);
 
-    await anchorProgram.createMatch(
-      {
-        winOracle: config.winOracle
-          ? new web3.PublicKey(config.winOracle)
-          : (
-              await PDA.getOracle(
-                new web3.PublicKey(config.oracleState.seed),
+    const createMatchArgs: Instructions.Matches.CreateMatchArgs = {
+      winOracle: config.winOracle
+        ? new web3.PublicKey(config.winOracle)
+        : (
+            await PDA.getOracle(
+              new web3.PublicKey(config.oracleState.seed),
 
-                config.oracleState.authority
-                  ? new web3.PublicKey(config.oracleState.authority)
-                  : walletKeyPair.publicKey
-              )
-            )[0],
-        matchState: config.matchState || { draft: true },
-        tokenEntryValidationRoot: null,
-        tokenEntryValidation: config.tokenEntryValidation
-          ? config.tokenEntryValidation
-          : null,
-        winOracleCooldown: new BN(config.winOracleCooldown || 0),
-        authority: config.authority
-          ? new web3.PublicKey(config.authority)
-          : walletKeyPair.publicKey,
-        space: config.space ? new BN(config.space) : new BN(150),
-        leaveAllowed: config.leaveAllowed,
-        joinAllowedDuringStart: config.joinAllowedDuringStart,
-        minimumAllowedEntryTime: config.minimumAllowedEntryTime
-          ? new BN(config.minimumAllowedEntryTime)
-          : null,
-      },
-      {},
-      config.oracleState
-    );
+              config.oracleState.authority
+                ? new web3.PublicKey(config.oracleState.authority)
+                : walletKeyPair.publicKey
+            )
+          )[0],
+      matchState: config.matchState || { draft: true },
+      tokenEntryValidationRoot: null,
+      tokenEntryValidation: config.tokenEntryValidation
+        ? config.tokenEntryValidation
+        : null,
+      winOracleCooldown: new BN(config.winOracleCooldown || 0),
+      authority: config.authority
+        ? new web3.PublicKey(config.authority)
+        : walletKeyPair.publicKey,
+      space: config.space ? new BN(config.space) : new BN(150),
+      leaveAllowed: config.leaveAllowed,
+      joinAllowedDuringStart: config.joinAllowedDuringStart,
+      minimumAllowedEntryTime: config.minimumAllowedEntryTime
+        ? new BN(config.minimumAllowedEntryTime)
+        : null,
+    };
+    if (config.desiredNamespaceArraySize) {
+      createMatchArgs.desiredNamespaceArraySize = new BN(
+        config.desiredNamespaceArraySize
+      );
+    }
+
+    await anchorProgram.createMatch(createMatchArgs);
   });
 
 programCommand("update_match")
@@ -119,8 +121,7 @@ programCommand("update_match")
                   : walletKeyPair.publicKey
               )
             )[0],
-      },
-      {}
+      }
     );
   });
 
@@ -264,23 +265,19 @@ programCommand("update_match_from_oracle")
     //@ts-ignore
     const config = JSON.parse(configString);
 
-    await anchorProgram.updateMatchFromOracle(
-      {},
-      {
-        winOracle: config.winOracle
-          ? new web3.PublicKey(config.winOracle)
-          : (
-              await PDA.getOracle(
-                new web3.PublicKey(config.oracleState.seed),
+    await anchorProgram.updateMatchFromOracle({
+      winOracle: config.winOracle
+        ? new web3.PublicKey(config.winOracle)
+        : (
+            await PDA.getOracle(
+              new web3.PublicKey(config.oracleState.seed),
 
-                config.oracleState.authority
-                  ? new web3.PublicKey(config.oracleState.authority)
-                  : walletKeyPair.publicKey
-              )
-            )[0],
-      },
-      {}
-    );
+              config.oracleState.authority
+                ? new web3.PublicKey(config.oracleState.authority)
+                : walletKeyPair.publicKey
+            )
+          )[0],
+    });
   });
 
 programCommand("disburse_tokens_by_oracle")
@@ -313,9 +310,9 @@ programCommand("disburse_tokens_by_oracle")
               : walletKeyPair.publicKey
           )
         )[0];
-    const oracleInstance = await anchorProgram.fetchOracle(winOracle);
-    for (let i = 0; i < oracleInstance.object.tokenTransfers.length; i++) {
-      const tfer = oracleInstance.object.tokenTransfers[i];
+    const oracleInstance = await anchorProgram.fetchWinOracle(winOracle);
+    for (let i = 0; i < oracleInstance.tokenTransfers.length; i++) {
+      const tfer = oracleInstance.tokenTransfers[i];
 
       await anchorProgram.disburseTokensByOracle(
         {
@@ -351,7 +348,6 @@ programCommand("drain_match")
     const config = JSON.parse(configString);
 
     await anchorProgram.drainMatch(
-      {},
       {
         receiver: walletKeyPair.publicKey,
       },
@@ -403,7 +399,7 @@ programCommand("drain_oracle")
     );
   });
 
-  programCommand("resize_oracle")
+programCommand("resize_oracle")
   .requiredOption(
     "-cp, --config-path <string>",
     "JSON file with match settings"
@@ -494,10 +490,10 @@ programCommand("show_match")
 
     const matchInstance = await anchorProgram.fetchMatch(actualOracle);
 
-    const oracleInstance = await anchorProgram.fetchOracle(actualOracle);
+    const oracleInstance = await anchorProgram.fetchWinOracle(actualOracle);
 
-    const u = matchInstance.object;
-    const o = oracleInstance.object;
+    const u = matchInstance;
+    const o = oracleInstance;
     log.setLevel("info");
     log.info("Match ", matchInstance.key.toBase58());
     log.info(
@@ -508,18 +504,18 @@ programCommand("show_match")
               log.info(
                 `--> ${
                   State.InheritanceState[u.inherited]
-                } ${u.namespace.toBase58()} Indexed: ${u.indexed}`
+                } ${u.namespace.toBase58()} Index: ${u.index}`
               );
           })
         : "Not Set"
     );
     log.info("State:", Object.keys(u.state)[0]);
     log.info("Win Oracle:", actualOracle);
-    log.info("Oracle Cooldown:", u.winOracleCooldown.toNumber());
+    log.info("Oracle Cooldown:", u.winOracleCooldown);
     log.info(
       "Last Oracle Check:",
-      u.lastOracleCheck.toNumber() > 0
-        ? new Date(u.lastOracleCheck.toNumber() * 1000)
+      u.lastOracleCheck > 0
+        ? new Date(u.lastOracleCheck * 1000)
         : "Never Checked"
     );
     log.info("Oracle Finalized:", o.finalized);
@@ -532,7 +528,7 @@ programCommand("show_match")
       o.tokenTransfers.map((k) => {
         log.info("--> From:", k.from.toBase58());
         log.info("--> To:", k.to ? k.to.toBase58() : "Burn");
-        log.info("--> Transfer Type:", MatchesState.TokenTransferType[k.tokenTransferType]);
+        log.info("--> Transfer Type:", k.tokenTransferType);
         log.info("--> Mint:", k.mint.toBase58());
         log.info("--> Amount:", k.amount.toNumber());
       });
@@ -548,15 +544,12 @@ programCommand("show_match")
     log.info(
       "Minimum Allowed Entry Time:",
       u.minimumAllowedEntryTime
-        ? new Date(u.minimumAllowedEntryTime.toNumber() * 1000)
+        ? new Date(u.minimumAllowedEntryTime * 1000)
         : "Unset"
     );
-    log.info(
-      "Current token transfer index:",
-      u.currentTokenTransferIndex.toNumber()
-    );
-    log.info("Token Types Added:", u.tokenTypesAdded.toNumber());
-    log.info("Token Types Removed:", u.tokenTypesRemoved.toNumber());
+    log.info("Current token transfer index:", u.currentTokenTransferIndex);
+    log.info("Token Types Added:", u.tokenTypesAdded);
+    log.info("Token Types Removed:", u.tokenTypesRemoved);
     log.info("Token Entry Validations:");
     if (u.tokenEntryValidation) {
       u.tokenEntryValidation.map((k) => {
@@ -608,3 +601,25 @@ function setLogLevel(value, prev) {
 }
 
 program.parse(process.argv);
+
+async function getMatchesProgram(
+  anchorWallet: NodeWallet | web3.Keypair,
+  env: string,
+  rpcUrl: string
+): Promise<MatchesProgram> {
+  if ((anchorWallet as web3.Keypair).secretKey) {
+    return MatchesProgram.getProgramWithWalletKeyPair(
+      MatchesProgram,
+      anchorWallet as web3.Keypair,
+      env,
+      rpcUrl
+    );
+  }
+
+  return MatchesProgram.getProgramWithWallet(
+    MatchesProgram,
+    anchorWallet as AnchorWallet,
+    env,
+    rpcUrl
+  );
+}

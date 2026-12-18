@@ -11,7 +11,10 @@ import {
 } from "../constants/programIds";
 import { PREFIX as ITEM_PREFIX, MARKER } from "../constants/item";
 import { PREFIX as MATCHES_PREFIX } from "../constants/matches";
-import { PREFIX as NAMESPACE_PREFIX, GATEKEEPER_PREFIX } from "../constants/namespace";
+import {
+  PREFIX as NAMESPACE_PREFIX,
+  GATEKEEPER_PREFIX,
+} from "../constants/namespace";
 import { PREFIX as PLAYER_PREFIX } from "../constants/player";
 import {
   PREFIX as STAKING_PREFIX,
@@ -26,6 +29,15 @@ export const getAtaForMint = async (
     [wallet.toBuffer(), TOKEN_PROGRAM_ID.toBuffer(), mint.toBuffer()],
     SPL_ASSOCIATED_TOKEN_ACCOUNT_PROGRAM_ID
   );
+};
+
+export const getPlayerRainVault = async (): Promise<web3.PublicKey> => {
+  return (
+    await web3.PublicKey.findProgramAddress(
+      [Buffer.from(PLAYER_PREFIX), Buffer.from("rain_vault")],
+      PLAYER_ID
+    )
+  )[0];
 };
 
 export const getMatch = async (
@@ -76,16 +88,25 @@ export const getNamespaceGatekeeperPDA = async (
   namespace: web3.PublicKey
 ): Promise<[web3.PublicKey, number]> => {
   return await web3.PublicKey.findProgramAddress(
-    [Buffer.from(NAMESPACE_PREFIX), namespace.toBuffer(), Buffer.from(GATEKEEPER_PREFIX)],
+    [
+      Buffer.from(NAMESPACE_PREFIX),
+      namespace.toBuffer(),
+      Buffer.from(GATEKEEPER_PREFIX),
+    ],
     NAMESPACE_ID
   );
 };
 
 export const getIndexPDA = async (
-  namespace: web3.PublicKey, page: BN,
+  namespace: web3.PublicKey,
+  page: BN
 ): Promise<[web3.PublicKey, number]> => {
   return await web3.PublicKey.findProgramAddress(
-    [Buffer.from(NAMESPACE_PREFIX), namespace.toBuffer(), page.toArrayLike(Buffer, "le", 8)],
+    [
+      Buffer.from(NAMESPACE_PREFIX),
+      namespace.toBuffer(),
+      page.toArrayLike(Buffer, "le", 8),
+    ],
     NAMESPACE_ID
   );
 };
@@ -120,6 +141,7 @@ export const getPlayerPDA = async (
 
 export const getItemActivationMarker = async (args: {
   itemMint: web3.PublicKey;
+  itemAccount: web3.PublicKey;
   index: BN;
   usageIndex: BN;
   amount: BN;
@@ -128,6 +150,7 @@ export const getItemActivationMarker = async (args: {
     [
       Buffer.from(ITEM_PREFIX),
       args.itemMint.toBuffer(),
+      args.itemAccount.toBuffer(),
       args.index.toArrayLike(Buffer, "le", 8),
       args.usageIndex.toArrayLike(Buffer, "le", 8),
       args.amount.toArrayLike(Buffer, "le", 8),
@@ -137,11 +160,40 @@ export const getItemActivationMarker = async (args: {
   );
 };
 
+export const getPlayerItemAccount = async (args: {
+  item: web3.PublicKey;
+  player: web3.PublicKey;
+}): Promise<[web3.PublicKey, number]> => {
+  return await web3.PublicKey.findProgramAddress(
+    [Buffer.from(PLAYER_PREFIX), args.item.toBuffer(), args.player.toBuffer()],
+    PLAYER_ID
+  );
+};
+
+export const getPlayerItemActivationMarker = async (args: {
+  item: web3.PublicKey;
+  player: web3.PublicKey;
+  itemUsageIndex: BN;
+  amount: BN;
+}): Promise<[web3.PublicKey, number]> => {
+  return await web3.PublicKey.findProgramAddress(
+    [
+      Buffer.from(PLAYER_PREFIX),
+      args.item.toBuffer(),
+      args.player.toBuffer(),
+      args.itemUsageIndex.toArrayLike(Buffer, "le", 8),
+      args.amount.toArrayLike(Buffer, "le", 8),
+      Buffer.from(MARKER),
+    ],
+    PLAYER_ID
+  );
+};
+
 export const getCraftItemCounter = async (args: {
   itemClassMint: web3.PublicKey;
   newItemMint: web3.PublicKey;
   craftItemMint: web3.PublicKey;
-  componentScope: String;
+  componentScope: string;
   craftItemIndex: BN;
   craftEscrowIndex: BN;
   classIndex: BN;
@@ -169,7 +221,7 @@ export const getCraftItemEscrow = async (args: {
   craftItemMint: web3.PublicKey;
   amountToMake: BN;
   amountToContributeFromThisContributor: BN;
-  componentScope: String;
+  componentScope: string;
   craftIndex: BN;
   classIndex: BN;
   craftEscrowIndex: BN;
@@ -199,7 +251,7 @@ export const getItemEscrow = async (args: {
   newItemMint: web3.PublicKey;
   newItemToken: web3.PublicKey;
   amountToMake: BN;
-  componentScope: String;
+  componentScope: string;
   craftEscrowIndex: BN;
   classIndex: BN;
 }): Promise<[web3.PublicKey, number]> => {
@@ -331,3 +383,109 @@ export const getEdition = async (
     )
   )[0];
 };
+
+export function getItemClassV1(items: web3.PublicKey): web3.PublicKey {
+  const [itemClass, _itemClassBump] = web3.PublicKey.findProgramAddressSync(
+    [Buffer.from("item_class_v1"), items.toBuffer()],
+    ITEM_ID
+  );
+
+  return itemClass;
+}
+
+export function getItemV1(itemMint: web3.PublicKey): web3.PublicKey {
+  const [item, _itemBump] = web3.PublicKey.findProgramAddressSync(
+    [Buffer.from("item_v1"), itemMint.toBuffer()],
+    ITEM_ID
+  );
+
+  return item;
+}
+
+export function getItemClassV2(items: web3.PublicKey): web3.PublicKey {
+  const [itemClass, _itemClassBump] = web3.PublicKey.findProgramAddressSync(
+    [Buffer.from("item_class"), items.toBuffer()],
+    ITEM_ID
+  );
+
+  return itemClass;
+}
+
+export function getItemV2(itemMint: web3.PublicKey): web3.PublicKey {
+  const [item, _itemBump] = web3.PublicKey.findProgramAddressSync(
+    [Buffer.from("item"), itemMint.toBuffer()],
+    ITEM_ID
+  );
+
+  return item;
+}
+
+export function getBuild(
+  itemClass: web3.PublicKey,
+  builder: web3.PublicKey
+): web3.PublicKey {
+  const [build, _buildBump] = web3.PublicKey.findProgramAddressSync(
+    [Buffer.from("build"), itemClass.toBuffer(), builder.toBuffer()],
+    ITEM_ID
+  );
+
+  return build;
+}
+
+export function getRecipe(
+  itemClass: web3.PublicKey,
+  recipeIndex: BN
+): web3.PublicKey {
+  const [recipe, _recipeBump] = web3.PublicKey.findProgramAddressSync(
+    [
+      Buffer.from("recipe"),
+      recipeIndex.toArrayLike(Buffer, "le", 8),
+      itemClass.toBuffer(),
+    ],
+    ITEM_ID
+  );
+
+  return recipe;
+}
+
+export function getPack(itemClass: web3.PublicKey, id: BN) {
+  const [pack, _packBump] = web3.PublicKey.findProgramAddressSync(
+    [
+      Buffer.from("pack"),
+      itemClass.toBuffer(),
+      id.toArrayLike(Buffer, "le", 8),
+    ],
+    ITEM_ID
+  );
+
+  return pack;
+}
+
+export function getBuildPermit(
+  recipe: web3.PublicKey,
+  builder: web3.PublicKey
+) {
+  const [buildPermit, _buildPermitBump] = web3.PublicKey.findProgramAddressSync(
+    [Buffer.from("build_permit"), builder.toBuffer(), recipe.toBuffer()],
+    ITEM_ID
+  );
+
+  return buildPermit;
+}
+
+export function getDeterministicIngredient(
+  recipe: web3.PublicKey,
+  ingredientMint: web3.PublicKey
+) {
+  const [deterministicIngredient, _deterministicIngredientBump] =
+    web3.PublicKey.findProgramAddressSync(
+      [
+        Buffer.from("deterministic_ingredient"),
+        recipe.toBuffer(),
+        ingredientMint.toBuffer(),
+      ],
+      ITEM_ID
+    );
+
+  return deterministicIngredient;
+}

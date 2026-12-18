@@ -1,0 +1,13 @@
+{
+  "newPlayerMint": "7LmihZJPobESB6nrWwk8xPneNFdeVACwg7PSjdAMrkPV",
+  "playerClassMint": "7LmihZJPobESB6nrWwk8xPneNFdeVACwg7PSjdAMrkPV",
+  "buildPermissivenessToUse": { "tokenHolder": true },
+  "newPlayerTokenHolder": null,
+  "classIndex": 0,
+  "newPlayerIndex": 5,
+  "parent": null,
+  "totalSpaceBytes": 400,
+  "storeMetadataFields": false,
+  "storeMint": false,
+  "metadataUpdateAuthority": null
+}

@@ -35,7 +35,7 @@ export const sendTransactionWithRetryWithKeypair = async (
   instructions: TransactionInstruction[],
   signers: Keypair[],
   commitment: Commitment = "singleGossip",
-  includesFeePayer: boolean = false,
+  includesFeePayer = false,
   block?: BlockhashAndFeeCalculator,
   beforeSend?: () => void
 ) => {
@@ -192,11 +192,9 @@ async function simulateTransaction(
   transaction: Transaction,
   commitment: Commitment
 ): Promise<RpcResponseAndContext<SimulatedTransactionResponse>> {
-  // @ts-ignore
-  transaction.recentBlockhash = await connection._recentBlockhash(
-    // @ts-ignore
-    connection._disableBlockhashCaching
-  );
+  transaction.recentBlockhash = (
+    await connection.getLatestBlockhash("single")
+  ).blockhash;
 
   const signData = transaction.serializeMessage();
   // @ts-ignore

@@ -1,18 +1,26 @@
 pub mod utils;
 
 use crate::utils::{assert_is_proper_class, assert_is_proper_instance, assert_part_of_namespace};
-use anchor_lang::{prelude::*, solana_program::sysvar, AnchorDeserialize, AnchorSerialize};
+use anchor_lang::{
+    prelude::{
+        borsh::{BorshDeserialize, BorshSerialize},
+        *,
+    },
+    solana_program::sysvar,
+    AnchorDeserialize, AnchorSerialize,
+};
 use anchor_spl::token::{Mint, Token, TokenAccount};
 use raindrops_item::{
-    program::Item,
+    program::RaindropsItem,
     utils::{
         assert_permissiveness_access, close_token_account, spl_token_transfer,
         AssertPermissivenessAccessArgs, TokenTransferParams,
     },
-    Boolean, ChildUpdatePropagationPermissiveness, NamespaceAndIndex, Permissiveness,
-    PermissivenessType,
+    NamespaceAndIndex, PermissivenessType as ItemPermissivenessType,
 };
-use raindrops_player::program::Player;
+use raindrops_player::program::RaindropsPlayer;
+use std::convert::From;
+
 anchor_lang::declare_id!("stk9HFnKhZN2PZjnn5C4wTzmeiAEgsDkbqnHkNjX1Z4");
 pub const PREFIX: &str = "staking";
 pub const STAKING_COUNTER: &str = "counter";
@@ -59,12 +67,12 @@ pub struct EndArtifactStakeCooldownArgs {
 }
 
 #[program]
-pub mod staking {
+pub mod raindrops_staking {
 
     use super::*;
 
-    pub fn begin_artifact_stake_warmup<'a, 'b, 'c, 'info>(
-        ctx: Context<'a, 'b, 'c, 'info, BeginArtifactStakeWarmup<'info>>,
+    pub fn begin_artifact_stake_warmup<'info>(
+        ctx: Context<'_, '_, '_, 'info, BeginArtifactStakeWarmup<'info>>,
         args: BeginArtifactStakeWarmupArgs,
     ) -> Result<()> {
         let namespace = &ctx.accounts.namespace;
@@ -101,15 +109,19 @@ pub mod staking {
 
         let namespace = assert_part_of_namespace(&artifact_unchecked.to_account_info(), namespace)?;
 
+        let permissiveness: Option<ItemPermissivenessType> =
+            staking_permissiveness_to_use.map(|p| p.into());
+
         assert_permissiveness_access(AssertPermissivenessAccessArgs {
             program_id: ctx.program_id,
             given_account: &artifact_class_unchecked.to_account_info(),
             remaining_accounts: ctx.remaining_accounts,
-            permissiveness_to_use: &staking_permissiveness_to_use,
+            permissiveness_to_use: &permissiveness,
             permissiveness_array: &artifact_class.data.staking_permissiveness,
             index: class_index,
             class_index: parent_class_index,
             account_mint: Some(&artifact_class_mint),
+            allowed_delegate: None,
         })?;
 
         for wl in &namespace.whitelisted_staking_mints {
@@ -133,11 +145,11 @@ pub mod staking {
             }
         }
 
-        return Err(error!(ErrorCode::StakingMintNotWhitelisted));
+        Err(error!(ErrorCode::StakingMintNotWhitelisted))
     }
 
-    pub fn end_artifact_stake_warmup<'a, 'b, 'c, 'info>(
-        ctx: Context<'a, 'b, 'c, 'info, EndArtifactStakeWarmup<'info>>,
+    pub fn end_artifact_stake_warmup<'info>(
+        ctx: Context<'_, '_, '_, 'info, EndArtifactStakeWarmup<'info>>,
         args: EndArtifactStakeWarmupArgs,
     ) -> Result<()> {
         let artifact_unchecked = &mut ctx.accounts.artifact;
@@ -169,8 +181,14 @@ pub mod staking {
             index,
         )?;
 
-        require!(staking_counter.event_type == 0, IncorrectStakingCounterType);
-        require!(staking_counter.event_start > 0, StakingWarmupNotStarted);
+        require!(
+            staking_counter.event_type == 0,
+            ErrorCode::IncorrectStakingCounterType
+        );
+        require!(
+            staking_counter.event_start > 0,
+            ErrorCode::StakingWarmupNotStarted
+        );
 
         if let Some(duration) = artifact_class.data.staking_warm_up_duration {
             require!(
@@ -179,7 +197,7 @@ pub mod staking {
                     .checked_add(duration as i64)
                     .ok_or(ErrorCode::NumericalOverflowError)?
                     <= clock.unix_timestamp,
-                StakingWarmupNotFinished
+                ErrorCode::StakingWarmupNotFinished
             )
         }
 
@@ -189,7 +207,7 @@ pub mod staking {
             args.artifact_class_mint.as_ref(),
             args.artifact_mint.as_ref(),
             &index.to_le_bytes(),
-            &staking_mint_key.as_ref(),
+            (staking_mint_key.as_ref()),
             &args.staking_index.to_le_bytes(),
             STAKING_COUNTER.as_bytes(),
             &[staking_counter.bump],
@@ -224,7 +242,7 @@ pub mod staking {
             &signer_seeds,
         )?;
 
-        if *artifact_unchecked.owner == raindrops_item::program::Item::id() {
+        if *artifact_unchecked.owner == raindrops_item::program::RaindropsItem::id() {
             let cpi_accounts = raindrops_item::cpi::accounts::UpdateTokensStaked {
                 item: artifact_unchecked.to_account_info(),
                 instruction_sysvar_account: ctx
@@ -235,7 +253,7 @@ pub mod staking {
 
             let cpi_args = raindrops_item::UpdateTokensStakedArgs {
                 item_mint: artifact_mint.key(),
-                index: index,
+                index,
                 staked: true,
                 amount: staking_amount,
             };
@@ -247,11 +265,11 @@ pub mod staking {
             // TODO: Add calling player::update_tokens_staked cpi
         }
 
-        return Ok(());
+        Ok(())
     }
 
-    pub fn begin_artifact_stake_cooldown<'a, 'b, 'c, 'info>(
-        ctx: Context<'a, 'b, 'c, 'info, BeginArtifactStakeCooldown<'info>>,
+    pub fn begin_artifact_stake_cooldown<'info>(
+        ctx: Context<'_, '_, '_, 'info, BeginArtifactStakeCooldown<'info>>,
         args: BeginArtifactStakeCooldownArgs,
     ) -> Result<()> {
         let artifact_unchecked = &mut ctx.accounts.artifact;
@@ -284,11 +302,14 @@ pub mod staking {
             index,
         )?;
 
+        let permissiveness: Option<ItemPermissivenessType> =
+            staking_permissiveness_to_use.map(|p| p.into());
+
         assert_permissiveness_access(AssertPermissivenessAccessArgs {
             program_id: ctx.program_id,
             given_account: &artifact_class_unchecked.to_account_info(),
             remaining_accounts: ctx.remaining_accounts,
-            permissiveness_to_use: &staking_permissiveness_to_use,
+            permissiveness_to_use: &permissiveness,
             permissiveness_array: if artifact_class.data.unstaking_permissiveness.is_some() {
                 &artifact_class.data.unstaking_permissiveness
             } else {
@@ -297,6 +318,7 @@ pub mod staking {
             index: class_index,
             class_index: parent_class_index,
             account_mint: Some(&artifact_class_mint),
+            allowed_delegate: None,
         })?;
 
         let staking_mint_key = staking_mint.key();
@@ -309,7 +331,7 @@ pub mod staking {
             args.artifact_class_mint.as_ref(),
             args.artifact_mint.as_ref(),
             &index.to_le_bytes(),
-            &staking_mint_key.as_ref(),
+            (staking_mint_key.as_ref()),
             &args.staking_index.to_le_bytes(),
             &[staking_escrow_bump],
         ];
@@ -325,7 +347,7 @@ pub mod staking {
             token_program: token_program.to_account_info(),
         })?;
 
-        if *artifact_unchecked.owner == raindrops_item::program::Item::id() {
+        if *artifact_unchecked.owner == raindrops_item::program::RaindropsItem::id() {
             let cpi_accounts = raindrops_item::cpi::accounts::UpdateTokensStaked {
                 item: artifact_unchecked.to_account_info(),
                 instruction_sysvar_account: ctx
@@ -336,7 +358,7 @@ pub mod staking {
 
             let cpi_args = raindrops_item::UpdateTokensStakedArgs {
                 item_mint: artifact_mint.key(),
-                index: index,
+                index,
                 staked: false,
                 amount: amount_to_unstake,
             };
@@ -355,11 +377,11 @@ pub mod staking {
         staking_counter.event_start = clock.unix_timestamp;
         staking_counter.event_type = 1;
 
-        return Ok(());
+        Ok(())
     }
 
-    pub fn end_artifact_stake_cooldown<'a, 'b, 'c, 'info>(
-        ctx: Context<'a, 'b, 'c, 'info, EndArtifactStakeCooldown<'info>>,
+    pub fn end_artifact_stake_cooldown<'info>(
+        ctx: Context<'_, '_, '_, 'info, EndArtifactStakeCooldown<'info>>,
         args: EndArtifactStakeCooldownArgs,
     ) -> Result<()> {
         let artifact_unchecked = &mut ctx.accounts.artifact;
@@ -390,8 +412,14 @@ pub mod staking {
             index,
         )?;
 
-        require!(staking_counter.event_type == 1, IncorrectStakingCounterType);
-        require!(staking_counter.event_start > 0, StakingCooldownNotStarted);
+        require!(
+            staking_counter.event_type == 1,
+            ErrorCode::IncorrectStakingCounterType
+        );
+        require!(
+            staking_counter.event_start > 0,
+            ErrorCode::StakingCooldownNotStarted
+        );
 
         if let Some(duration) = artifact_class.data.staking_cooldown_duration {
             require!(
@@ -400,7 +428,7 @@ pub mod staking {
                     .checked_add(duration as i64)
                     .ok_or(ErrorCode::NumericalOverflowError)?
                     <= clock.unix_timestamp,
-                StakingCooldownNotFinished
+                ErrorCode::StakingCooldownNotFinished
             )
         }
 
@@ -411,7 +439,7 @@ pub mod staking {
             args.artifact_class_mint.as_ref(),
             args.artifact_mint.as_ref(),
             &index.to_le_bytes(),
-            &staking_mint_key.as_ref(),
+            (staking_mint_key.as_ref()),
             &args.staking_index.to_le_bytes(),
             STAKING_COUNTER.as_bytes(),
             staking_account_key.as_ref(),
@@ -445,7 +473,7 @@ pub mod staking {
             &signer_seeds,
         )?;
 
-        return Ok(());
+        Ok(())
     }
 }
 
@@ -479,7 +507,7 @@ pub struct BeginArtifactStakeWarmup<'info> {
             args.artifact_class_mint.as_ref(),
             args.artifact_mint.as_ref(),
             &args.index.to_le_bytes(),
-            &staking_mint.key().as_ref(),
+            staking_mint.key().as_ref(),
             &args.staking_index.to_le_bytes(),
         ],
         bump,
@@ -495,7 +523,7 @@ pub struct BeginArtifactStakeWarmup<'info> {
             args.artifact_class_mint.as_ref(),
             args.artifact_mint.as_ref(),
             &args.index.to_le_bytes(),
-            &staking_mint.key().as_ref(),
+            staking_mint.key().as_ref(),
             &args.staking_index.to_le_bytes(),
             STAKING_COUNTER.as_bytes(),
         ],
@@ -534,7 +562,7 @@ pub struct EndArtifactStakeWarmup<'info> {
             args.artifact_class_mint.as_ref(),
             args.artifact_mint.as_ref(),
             &args.index.to_le_bytes(),
-            &staking_mint.key().as_ref(),
+            staking_mint.key().as_ref(),
             &args.staking_index.to_le_bytes(),
         ],
         bump,
@@ -547,7 +575,7 @@ pub struct EndArtifactStakeWarmup<'info> {
             args.artifact_class_mint.as_ref(),
             args.artifact_mint.as_ref(),
             &args.index.to_le_bytes(),
-            &staking_mint.key().as_ref(),
+            staking_mint.key().as_ref(),
             &args.staking_index.to_le_bytes(),
             STAKING_COUNTER.as_bytes(),
         ],
@@ -561,7 +589,7 @@ pub struct EndArtifactStakeWarmup<'info> {
             args.artifact_class_mint.as_ref(),
             args.artifact_mint.as_ref(),
             &args.index.to_le_bytes(),
-            &staking_mint.key().as_ref(),
+            staking_mint.key().as_ref(),
         ],
         bump,
         token::mint = staking_mint,
@@ -572,8 +600,8 @@ pub struct EndArtifactStakeWarmup<'info> {
     staking_mint: Box<Account<'info, Mint>>,
     #[account(mut)]
     payer: Signer<'info>,
-    item_program: Program<'info, Item>,
-    player_program: Program<'info, Player>,
+    item_program: Program<'info, RaindropsItem>,
+    player_program: Program<'info, RaindropsPlayer>,
     system_program: Program<'info, System>,
     token_program: Program<'info, Token>,
     rent: Sysvar<'info, Rent>,
@@ -598,7 +626,7 @@ pub struct BeginArtifactStakeCooldown<'info> {
             args.artifact_class_mint.as_ref(),
             args.artifact_mint.as_ref(),
             &args.index.to_le_bytes(),
-            &staking_mint.key().as_ref(),
+            staking_mint.key().as_ref(),
             &args.staking_index.to_le_bytes(),
         ],
         bump,
@@ -620,7 +648,7 @@ pub struct BeginArtifactStakeCooldown<'info> {
             args.artifact_class_mint.as_ref(),
             args.artifact_mint.as_ref(),
             &args.index.to_le_bytes(),
-            &staking_mint.key().as_ref(),
+            staking_mint.key().as_ref(),
             &args.staking_index.to_le_bytes(),
             STAKING_COUNTER.as_bytes(),
             staking_account.key().as_ref(),
@@ -637,7 +665,7 @@ pub struct BeginArtifactStakeCooldown<'info> {
             args.artifact_class_mint.as_ref(),
             args.artifact_mint.as_ref(),
             &args.index.to_le_bytes(),
-            &staking_mint.key().as_ref(),
+            staking_mint.key().as_ref(),
         ],
         bump,
     )]
@@ -647,8 +675,8 @@ pub struct BeginArtifactStakeCooldown<'info> {
     staking_mint: Box<Account<'info, Mint>>,
     #[account(mut)]
     payer: Signer<'info>,
-    item_program: Program<'info, Item>,
-    player_program: Program<'info, Player>,
+    item_program: Program<'info, RaindropsItem>,
+    player_program: Program<'info, RaindropsPlayer>,
     system_program: Program<'info, System>,
     token_program: Program<'info, Token>,
     rent: Sysvar<'info, Rent>,
@@ -673,7 +701,7 @@ pub struct EndArtifactStakeCooldown<'info> {
             args.artifact_class_mint.as_ref(),
             args.artifact_mint.as_ref(),
             &args.index.to_le_bytes(),
-            &staking_mint.key().as_ref(),
+            staking_mint.key().as_ref(),
             &args.staking_index.to_le_bytes(),
         ],
         bump,
@@ -686,7 +714,7 @@ pub struct EndArtifactStakeCooldown<'info> {
             args.artifact_class_mint.as_ref(),
             args.artifact_mint.as_ref(),
             &args.index.to_le_bytes(),
-            &staking_mint.key().as_ref(),
+            staking_mint.key().as_ref(),
             &args.staking_index.to_le_bytes(),
             STAKING_COUNTER.as_bytes(),
             staking_account.key().as_ref(),
@@ -709,21 +737,22 @@ pub struct StakingCounter {
     pub event_type: u8,
 }
 
-#[derive(AnchorSerialize, AnchorDeserialize, Clone)]
+// use Borsh here so that these foreign types do not get imported into our IDL and break the Anchor TS generation
+#[derive(BorshSerialize, BorshDeserialize, Clone)]
 pub struct ArtifactClassData {
-    pub children_must_be_editions: Option<Boolean>,
-    pub builder_must_be_holder: Option<Boolean>,
-    pub update_permissiveness: Option<Vec<Permissiveness>>,
-    pub build_permissiveness: Option<Vec<Permissiveness>>,
+    pub children_must_be_editions: Option<raindrops_item::Boolean>,
+    pub builder_must_be_holder: Option<raindrops_item::Boolean>,
+    pub update_permissiveness: Option<Vec<raindrops_item::Permissiveness>>,
+    pub build_permissiveness: Option<Vec<raindrops_item::Permissiveness>>,
     pub staking_warm_up_duration: Option<u64>,
     pub staking_cooldown_duration: Option<u64>,
-    pub staking_permissiveness: Option<Vec<Permissiveness>>,
+    pub staking_permissiveness: Option<Vec<raindrops_item::Permissiveness>>,
     // if not set, assumed to use staking permissiveness
-    pub unstaking_permissiveness: Option<Vec<Permissiveness>>,
-    pub child_update_propagation_permissiveness: Option<Vec<ChildUpdatePropagationPermissiveness>>,
+    pub unstaking_permissiveness: Option<Vec<raindrops_item::Permissiveness>>,
+    pub child_update_propagation_permissiveness:
+        Option<Vec<raindrops_item::ChildUpdatePropagationPermissiveness>>,
 }
 
-#[account]
 pub struct ArtifactClass {
     pub namespaces: Option<Vec<NamespaceAndIndex>>,
     pub parent: Option<Pubkey>,
@@ -738,7 +767,6 @@ pub struct ArtifactClass {
     pub data: ArtifactClassData,
 }
 
-#[account]
 pub struct Artifact {
     pub namespaces: Option<Vec<NamespaceAndIndex>>,
     pub parent: Pubkey,
@@ -750,6 +778,40 @@ pub struct Artifact {
     pub edition: Option<Pubkey>,
     pub bump: u8,
     pub tokens_staked: u64,
+}
+
+#[derive(AnchorSerialize, AnchorDeserialize, Clone, PartialEq, Eq, Debug)]
+pub enum PermissivenessType {
+    TokenHolder,
+    ParentTokenHolder,
+    UpdateAuthority,
+    Anybody,
+}
+
+impl From<raindrops_item::PermissivenessType> for PermissivenessType {
+    fn from(value: raindrops_item::PermissivenessType) -> Self {
+        match value {
+            raindrops_item::PermissivenessType::Anybody => PermissivenessType::Anybody,
+            raindrops_item::PermissivenessType::ParentTokenHolder => {
+                PermissivenessType::ParentTokenHolder
+            }
+            raindrops_item::PermissivenessType::TokenHolder => PermissivenessType::TokenHolder,
+            raindrops_item::PermissivenessType::UpdateAuthority => {
+                PermissivenessType::UpdateAuthority
+            }
+        }
+    }
+}
+
+impl From<PermissivenessType> for ItemPermissivenessType {
+    fn from(val: PermissivenessType) -> Self {
+        match val {
+            PermissivenessType::TokenHolder => ItemPermissivenessType::TokenHolder,
+            PermissivenessType::ParentTokenHolder => ItemPermissivenessType::ParentTokenHolder,
+            PermissivenessType::UpdateAuthority => ItemPermissivenessType::UpdateAuthority,
+            PermissivenessType::Anybody => ItemPermissivenessType::Anybody,
+        }
+    }
 }
 
 #[error_code]

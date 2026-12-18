@@ -1,14 +1,23 @@
 {
   "$schema": "https://turborepo.org/schema.json",
-  "baseBranch": "origin/master",
   "pipeline": {
+    "format": {
+      "outputs": []
+    },
+    "format:check": {
+      "outputs": ["^format:check"]
+    },
     "lint": {
       "outputs": []
     },
     "lint:check": {
-      "outputs": ["^lint:check"]
+      "outputs": ["format:check"]
     },
     "build": {
+      "dependsOn": [],
+      "outputs": ["dist/**", "build/**", "target/**"]
+    },
+    "build:ci": {
       "dependsOn": ["lint:check"],
       "outputs": ["dist/**", "build/**", "target/**"]
     },

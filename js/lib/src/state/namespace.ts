@@ -1,5 +1,6 @@
 import { web3 } from "@project-serum/anchor";
 import { NamespaceAndIndex } from "./common";
+import * as pids from "../constants/programIds";
 
 export class PermissivenessSettings {
   namespacePermissiveness: Permissiveness;
@@ -11,10 +12,10 @@ export class PermissivenessSettings {
 }
 
 export enum Permissiveness {
-  All,
-  Whitelist,
-  Blacklist,
-  Namespace,
+  All = "ALL",
+  Whitelist = "WHITELIST",
+  Blacklist = "BLACKLIST",
+  Namespace = "NAMESPACE",
 }
 
 // conver enum to an anchor compatible type
@@ -43,24 +44,16 @@ export class Filter {
 
   constructor(
     filterType: FilterType,
-    filterData: FilterNamespaces | FilterCategories | FilterKey
+    filterData: FilterNamespaces | FilterKey
   ) {
+    const filterNs = filterData as FilterNamespaces;
+    const filterKeys = filterData as FilterKey;
+
     switch (filterType) {
       case FilterType.FilterNamespaces:
-        const filterNs = filterData as FilterNamespaces;
         this.filter = { namespace: { namespaces: filterNs.namespaces } };
         break;
-      case FilterType.FilterCategories:
-        const filterCategories = filterData as FilterCategories;
-        this.filter = {
-          category: {
-            namespace: filterCategories.namespace,
-            category: filterCategories.category,
-          },
-        };
-        break;
       case FilterType.FilterKey:
-        const filterKeys = filterData as FilterKey;
         this.filter = {
           key: {
             key: filterKeys.key,
@@ -75,9 +68,9 @@ export class Filter {
 }
 
 export enum FilterType {
-  FilterNamespaces,
-  FilterCategories,
-  FilterKey,
+  FilterNamespaces = "NAMESPACES",
+  FilterCategories = "CATEGORIES",
+  FilterKey = "KEY",
 }
 
 export class FilterNamespaces {
@@ -88,11 +81,6 @@ export class FilterNamespaces {
   }
 }
 
-export interface FilterCategories {
-  namespace: web3.PublicKey;
-  category: Array<string> | null;
-}
-
 export interface FilterKey {
   key: web3.PublicKey;
   mint: web3.PublicKey;
@@ -101,10 +89,10 @@ export interface FilterKey {
 }
 
 export enum TokenType {
-  Player,
-  Item,
-  Mission,
-  Namespace,
+  Player = "PLAYER",
+  Item = "ITEM",
+  Mission = "MISSION",
+  Namespace = "NAMESPACE",
 }
 
 // conver enum to an anchor compatible type
@@ -139,6 +127,9 @@ export class Namespace {
   bump: number;
   whitelistedStakingMints: web3.PublicKey[];
   gatekeeper: web3.PublicKey | null;
+  paymentAmount: number | null;
+  paymentMint: web3.PublicKey | null;
+  paymentVault: web3.PublicKey | null;
 
   constructor(key, data) {
     this.key = key;
@@ -156,6 +147,11 @@ export class Namespace {
     this.bump = data.bump;
     this.whitelistedStakingMints = data.whitelistedStakingMints;
     this.gatekeeper = data.gatekeeper;
+    this.paymentAmount = data.paymentAmount
+      ? data.paymentAmount.toNumber()
+      : null;
+    this.paymentMint = data.paymentMint;
+    this.paymentVault = data.paymentVault;
   }
 
   print(log) {
@@ -166,7 +162,7 @@ export class Namespace {
       this.namespaces.map((n) => {
         log.info(`{`);
         log.info(`\tnamespace: ${n.namespace.toBase58()}`);
-        log.info(`\tindexed: ${n.indexed}`);
+        log.info(`\tindex: ${n.index}`);
         log.info(`\tinherited: ${Object.keys(n.inherited).join(", ")}`);
         log.info(`}`);
       });
@@ -251,6 +247,15 @@ export class Namespace {
       });
       log.info("]");
     }
+    if (this.paymentAmount) {
+      log.info(`Payment Amount: ${this.paymentAmount}`);
+    }
+    if (this.paymentMint) {
+      log.info(`Payment Mint: ${this.paymentMint.toString()}`);
+    }
+    if (this.paymentVault) {
+      log.info(`Payment Vault: ${this.paymentVault.toString()}`);
+    }
   }
 }
 
@@ -265,5 +270,70 @@ export class NamespaceGatekeeper {
     this.artifactFilters = data.artifactFilters;
     this.namespace = data.namespace;
     this.bump = data.bump;
+  }
+}
+
+export class NamespaceIndex {
+  address: web3.PublicKey;
+  namespace: web3.PublicKey;
+  bump: number;
+  page: number;
+  caches: web3.PublicKey[];
+
+  constructor(address, data) {
+    this.address = address;
+    this.namespace = data.namespace;
+    this.bump = data.bump;
+    this.page = data.page;
+    this.caches = data.caches;
+  }
+}
+
+export enum RaindropsProgram {
+  Item,
+  Namespace,
+  Matches,
+  Staking,
+  Player,
+}
+
+export namespace RaindropsProgram {
+  export function getRaindropsProgram(
+    program: RaindropsProgram
+  ): web3.PublicKey {
+    switch (program) {
+      case RaindropsProgram.Item:
+        return pids.ITEM_ID;
+      case RaindropsProgram.Namespace:
+        return pids.NAMESPACE_ID;
+      case RaindropsProgram.Matches:
+        return pids.MATCHES_ID;
+      case RaindropsProgram.Player:
+        return pids.PLAYER_ID;
+      case RaindropsProgram.Staking:
+        return pids.STAKING_ID;
+      default:
+        throw new Error(`Unknown RaindropsProgram: ${program}`);
+    }
+  }
+
+  export function getRaindropsProgramFromAddress(
+    addressStr: string
+  ): RaindropsProgram {
+    const address = new web3.PublicKey(addressStr);
+
+    if (address.equals(pids.ITEM_ID)) {
+      return RaindropsProgram.Item;
+    } else if (address.equals(pids.NAMESPACE_ID)) {
+      return RaindropsProgram.Namespace;
+    } else if (address.equals(pids.MATCHES_ID)) {
+      return RaindropsProgram.Matches;
+    } else if (address.equals(pids.PLAYER_ID)) {
+      return RaindropsProgram.Player;
+    } else if (address.equals(pids.STAKING_ID)) {
+      return RaindropsProgram.Staking;
+    }
+
+    throw new Error(`Unknown RaindropsProgram: ${address}`);
   }
 }
