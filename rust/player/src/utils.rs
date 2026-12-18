@@ -192,7 +192,10 @@ pub fn assert_builder_must_be_holder_check(
 ) -> Result<()> {
     if let Some(b) = &player_class_data.settings.builder_must_be_holder {
         if b.boolean {
-            require!(new_player_token_holder.is_signer, MustBeHolderToBuild)
+            require!(
+                new_player_token_holder.is_signer,
+                ErrorCode::MustBeHolderToBuild
+            )
         }
     }
 
@@ -2098,7 +2101,7 @@ pub fn leave_namespace(
     for mut ns in current_namespaces {
         if ns.namespace == leave_namespace.key() && !left {
             // if the artifact is still cached, error
-            if ns.index != None {
+            if ns.index.is_some() {
                 return Err(error!(ErrorCode::FailedToLeaveNamespace));
             };
             ns.namespace = anchor_lang::solana_program::system_program::id();

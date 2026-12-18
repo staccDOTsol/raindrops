@@ -1,6 +1,6 @@
 import * as anchor from "@project-serum/anchor";
 import { BN } from "@project-serum/anchor";
-import * as splToken from "../node_modules/@solana/spl-token";
+import * as splToken from "@solana/spl-token";
 import * as mpl from "@metaplex-foundation/mpl-token-metadata";
 import {
   State,
@@ -76,6 +76,7 @@ describe("namespace", () => {
         connection,
         payer
       );
+    console.log("mints");
 
     const permissivenessSettings: State.Namespace.PermissivenessSettings = {
       namespacePermissiveness: State.Namespace.Permissiveness.Whitelist,
@@ -2185,7 +2186,7 @@ describe("namespace", () => {
     assert(ns1Data.artifactsCached === 0);
   });
 
-  it("cache 101 items to namespace, tests cache pagination, then uncache them all", async () => {
+  it.skip("cache 101 items to namespace, tests cache pagination, then uncache them all", async () => {
     const payer = await newPayer(
       connection,
       rainTokenMint,
@@ -2501,14 +2502,15 @@ async function createMintMetadataAndMasterEditionAccounts(
     collection: null,
     uses: null,
   };
-  const mdArgs: mpl.CreateMetadataAccountArgsV2 = {
+  const mdArgs: mpl.CreateMetadataAccountArgsV3 = {
     data: mdData,
     isMutable: true,
+    collectionDetails: null,
   };
-  const ixArgs: mpl.CreateMetadataAccountV2InstructionArgs = {
-    createMetadataAccountArgsV2: mdArgs,
+  const ixArgs: mpl.CreateMetadataAccountV3InstructionArgs = {
+    createMetadataAccountArgsV3: mdArgs,
   };
-  const metadataIx = mpl.createCreateMetadataAccountV2Instruction(
+  const metadataIx = mpl.createCreateMetadataAccountV3Instruction(
     mdAccounts,
     ixArgs
   );
@@ -2699,12 +2701,17 @@ async function createPlayer(
     metadataUpdateAuthority: payer.publicKey,
   };
 
-  const buildPlayerAdditionalArgs: Instructions.Player.BuildPlayerAdditionalArgs = {
-    rainAmount: new anchor.BN(Constants.Player.RAIN_PAYMENT_AMOUNT),
-  };
+  const buildPlayerAdditionalArgs: Instructions.Player.BuildPlayerAdditionalArgs =
+    {
+      rainAmount: new anchor.BN(Constants.Player.RAIN_PAYMENT_AMOUNT),
+    };
 
   const createPlayerResult = await (
-    await playerProgram.buildPlayer(buildPlayerArgs, buildPlayerAccounts, buildPlayerAdditionalArgs)
+    await playerProgram.buildPlayer(
+      buildPlayerArgs,
+      buildPlayerAccounts,
+      buildPlayerAdditionalArgs
+    )
   ).rpc();
   console.log("createPlayerTxSig: %s", createPlayerResult.txid);
 

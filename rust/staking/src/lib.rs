@@ -1,7 +1,14 @@
 pub mod utils;
 
 use crate::utils::{assert_is_proper_class, assert_is_proper_instance, assert_part_of_namespace};
-use anchor_lang::{prelude::*, solana_program::sysvar, AnchorDeserialize, AnchorSerialize};
+use anchor_lang::{
+    prelude::{
+        borsh::{BorshDeserialize, BorshSerialize},
+        *,
+    },
+    solana_program::sysvar,
+    AnchorDeserialize, AnchorSerialize,
+};
 use anchor_spl::token::{Mint, Token, TokenAccount};
 use raindrops_item::{
     program::RaindropsItem,
@@ -9,10 +16,11 @@ use raindrops_item::{
         assert_permissiveness_access, close_token_account, spl_token_transfer,
         AssertPermissivenessAccessArgs, TokenTransferParams,
     },
-    Boolean, ChildUpdatePropagationPermissiveness, NamespaceAndIndex, Permissiveness,
-    PermissivenessType as ItemPermissivenessType,
+    NamespaceAndIndex, PermissivenessType as ItemPermissivenessType,
 };
 use raindrops_player::program::RaindropsPlayer;
+use std::convert::From;
+
 anchor_lang::declare_id!("stk9HFnKhZN2PZjnn5C4wTzmeiAEgsDkbqnHkNjX1Z4");
 pub const PREFIX: &str = "staking";
 pub const STAKING_COUNTER: &str = "counter";
@@ -63,8 +71,8 @@ pub mod raindrops_staking {
 
     use super::*;
 
-    pub fn begin_artifact_stake_warmup<'a, 'b, 'c, 'info>(
-        ctx: Context<'a, 'b, 'c, 'info, BeginArtifactStakeWarmup<'info>>,
+    pub fn begin_artifact_stake_warmup<'info>(
+        ctx: Context<'_, '_, '_, 'info, BeginArtifactStakeWarmup<'info>>,
         args: BeginArtifactStakeWarmupArgs,
     ) -> Result<()> {
         let namespace = &ctx.accounts.namespace;
@@ -102,7 +110,7 @@ pub mod raindrops_staking {
         let namespace = assert_part_of_namespace(&artifact_unchecked.to_account_info(), namespace)?;
 
         let permissiveness: Option<ItemPermissivenessType> =
-            staking_permissiveness_to_use.map(|p| p.to_item_permissiveness());
+            staking_permissiveness_to_use.map(|p| p.into());
 
         assert_permissiveness_access(AssertPermissivenessAccessArgs {
             program_id: ctx.program_id,
@@ -140,8 +148,8 @@ pub mod raindrops_staking {
         Err(error!(ErrorCode::StakingMintNotWhitelisted))
     }
 
-    pub fn end_artifact_stake_warmup<'a, 'b, 'c, 'info>(
-        ctx: Context<'a, 'b, 'c, 'info, EndArtifactStakeWarmup<'info>>,
+    pub fn end_artifact_stake_warmup<'info>(
+        ctx: Context<'_, '_, '_, 'info, EndArtifactStakeWarmup<'info>>,
         args: EndArtifactStakeWarmupArgs,
     ) -> Result<()> {
         let artifact_unchecked = &mut ctx.accounts.artifact;
@@ -173,8 +181,14 @@ pub mod raindrops_staking {
             index,
         )?;
 
-        require!(staking_counter.event_type == 0, IncorrectStakingCounterType);
-        require!(staking_counter.event_start > 0, StakingWarmupNotStarted);
+        require!(
+            staking_counter.event_type == 0,
+            ErrorCode::IncorrectStakingCounterType
+        );
+        require!(
+            staking_counter.event_start > 0,
+            ErrorCode::StakingWarmupNotStarted
+        );
 
         if let Some(duration) = artifact_class.data.staking_warm_up_duration {
             require!(
@@ -183,7 +197,7 @@ pub mod raindrops_staking {
                     .checked_add(duration as i64)
                     .ok_or(ErrorCode::NumericalOverflowError)?
                     <= clock.unix_timestamp,
-                StakingWarmupNotFinished
+                ErrorCode::StakingWarmupNotFinished
             )
         }
 
@@ -254,8 +268,8 @@ pub mod raindrops_staking {
         Ok(())
     }
 
-    pub fn begin_artifact_stake_cooldown<'a, 'b, 'c, 'info>(
-        ctx: Context<'a, 'b, 'c, 'info, BeginArtifactStakeCooldown<'info>>,
+    pub fn begin_artifact_stake_cooldown<'info>(
+        ctx: Context<'_, '_, '_, 'info, BeginArtifactStakeCooldown<'info>>,
         args: BeginArtifactStakeCooldownArgs,
     ) -> Result<()> {
         let artifact_unchecked = &mut ctx.accounts.artifact;
@@ -289,7 +303,7 @@ pub mod raindrops_staking {
         )?;
 
         let permissiveness: Option<ItemPermissivenessType> =
-            staking_permissiveness_to_use.map(|p| p.to_item_permissiveness());
+            staking_permissiveness_to_use.map(|p| p.into());
 
         assert_permissiveness_access(AssertPermissivenessAccessArgs {
             program_id: ctx.program_id,
@@ -366,8 +380,8 @@ pub mod raindrops_staking {
         Ok(())
     }
 
-    pub fn end_artifact_stake_cooldown<'a, 'b, 'c, 'info>(
-        ctx: Context<'a, 'b, 'c, 'info, EndArtifactStakeCooldown<'info>>,
+    pub fn end_artifact_stake_cooldown<'info>(
+        ctx: Context<'_, '_, '_, 'info, EndArtifactStakeCooldown<'info>>,
         args: EndArtifactStakeCooldownArgs,
     ) -> Result<()> {
         let artifact_unchecked = &mut ctx.accounts.artifact;
@@ -398,8 +412,14 @@ pub mod raindrops_staking {
             index,
         )?;
 
-        require!(staking_counter.event_type == 1, IncorrectStakingCounterType);
-        require!(staking_counter.event_start > 0, StakingCooldownNotStarted);
+        require!(
+            staking_counter.event_type == 1,
+            ErrorCode::IncorrectStakingCounterType
+        );
+        require!(
+            staking_counter.event_start > 0,
+            ErrorCode::StakingCooldownNotStarted
+        );
 
         if let Some(duration) = artifact_class.data.staking_cooldown_duration {
             require!(
@@ -408,7 +428,7 @@ pub mod raindrops_staking {
                     .checked_add(duration as i64)
                     .ok_or(ErrorCode::NumericalOverflowError)?
                     <= clock.unix_timestamp,
-                StakingCooldownNotFinished
+                ErrorCode::StakingCooldownNotFinished
             )
         }
 
@@ -717,18 +737,20 @@ pub struct StakingCounter {
     pub event_type: u8,
 }
 
-#[derive(AnchorSerialize, AnchorDeserialize, Clone)]
+// use Borsh here so that these foreign types do not get imported into our IDL and break the Anchor TS generation
+#[derive(BorshSerialize, BorshDeserialize, Clone)]
 pub struct ArtifactClassData {
-    pub children_must_be_editions: Option<Boolean>,
-    pub builder_must_be_holder: Option<Boolean>,
-    pub update_permissiveness: Option<Vec<Permissiveness>>,
-    pub build_permissiveness: Option<Vec<Permissiveness>>,
+    pub children_must_be_editions: Option<raindrops_item::Boolean>,
+    pub builder_must_be_holder: Option<raindrops_item::Boolean>,
+    pub update_permissiveness: Option<Vec<raindrops_item::Permissiveness>>,
+    pub build_permissiveness: Option<Vec<raindrops_item::Permissiveness>>,
     pub staking_warm_up_duration: Option<u64>,
     pub staking_cooldown_duration: Option<u64>,
-    pub staking_permissiveness: Option<Vec<Permissiveness>>,
+    pub staking_permissiveness: Option<Vec<raindrops_item::Permissiveness>>,
     // if not set, assumed to use staking permissiveness
-    pub unstaking_permissiveness: Option<Vec<Permissiveness>>,
-    pub child_update_propagation_permissiveness: Option<Vec<ChildUpdatePropagationPermissiveness>>,
+    pub unstaking_permissiveness: Option<Vec<raindrops_item::Permissiveness>>,
+    pub child_update_propagation_permissiveness:
+        Option<Vec<raindrops_item::ChildUpdatePropagationPermissiveness>>,
 }
 
 pub struct ArtifactClass {
@@ -766,9 +788,24 @@ pub enum PermissivenessType {
     Anybody,
 }
 
-impl PermissivenessType {
-    pub fn to_item_permissiveness(&self) -> ItemPermissivenessType {
-        match self {
+impl From<raindrops_item::PermissivenessType> for PermissivenessType {
+    fn from(value: raindrops_item::PermissivenessType) -> Self {
+        match value {
+            raindrops_item::PermissivenessType::Anybody => PermissivenessType::Anybody,
+            raindrops_item::PermissivenessType::ParentTokenHolder => {
+                PermissivenessType::ParentTokenHolder
+            }
+            raindrops_item::PermissivenessType::TokenHolder => PermissivenessType::TokenHolder,
+            raindrops_item::PermissivenessType::UpdateAuthority => {
+                PermissivenessType::UpdateAuthority
+            }
+        }
+    }
+}
+
+impl From<PermissivenessType> for ItemPermissivenessType {
+    fn from(val: PermissivenessType) -> Self {
+        match val {
             PermissivenessType::TokenHolder => ItemPermissivenessType::TokenHolder,
             PermissivenessType::ParentTokenHolder => ItemPermissivenessType::ParentTokenHolder,
             PermissivenessType::UpdateAuthority => ItemPermissivenessType::UpdateAuthority,

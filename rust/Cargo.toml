@@ -4,7 +4,9 @@ members = [
   "player/",
   "namespace/",
   "matches/",
-  "staking/"
+  "staking/",
+  "avatar/",
+  "itemv2"
 ]
 exclude = [
 ]

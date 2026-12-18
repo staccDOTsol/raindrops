@@ -25,6 +25,10 @@ export const STAKING_ID = new web3.PublicKey(
   "stk9HFnKhZN2PZjnn5C4wTzmeiAEgsDkbqnHkNjX1Z4"
 );
 
+export const AVATAR_ID = new web3.PublicKey(
+  "AvAtARWmYZLbUFfoQc3RzT7zR5zLRs92VSMm8CsCadYN"
+);
+
 export const WRAPPED_SOL_MINT = new web3.PublicKey(
   "So11111111111111111111111111111111111111112"
 );
@@ -39,4 +43,8 @@ export const SPL_ASSOCIATED_TOKEN_ACCOUNT_PROGRAM_ID = new web3.PublicKey(
 
 export const TOKEN_METADATA_PROGRAM_ID = new web3.PublicKey(
   "metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s"
+);
+
+export const MPL_AUTH_RULES_PROGRAM_ID = new web3.PublicKey(
+  "auth9SigNpDKz4sJJ1DfCTuZrZNSAgh9sFD3rboVmgg"
 );
